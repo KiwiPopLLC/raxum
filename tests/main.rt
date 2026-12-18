@@ -1,0 +1,16 @@
+use raxum::{Request, Status};
+
+fn main() -> u8 {
+    let mut request = Request::new();
+    if let Ok(true) = request.push(b"GET /xy/", 8) { return 1; }
+    let end = b"Q%20R?x HTTP/1.1\r\n\r\n";
+    if let Err(_) = request.push(end, 20) { return 2; }
+    match request.get(b"/xy/") {
+        Ok(p) => if p.len != 3 || p.bytes[1] != 32 { return 3; },
+        Err(_) => return 4,
+    }
+    match request.get(b"/hello/") {
+        Err(Status::NotFound) => 0,
+        _ => 5,
+    }
+}

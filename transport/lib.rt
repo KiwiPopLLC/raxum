@@ -1,0 +1,25 @@
+//! Rokio adapter. One bounded request and response per connection.
+use raxum::{Request, Response, Status};
+use rokio::net::TcpStream;
+
+pub async fn receive(stream: &mut TcpStream) -> Result<Request, Status> {
+    let mut request = Request::new();
+    let mut bytes = [0u8; 1024];
+    loop {
+        match stream.read(&mut bytes).await {
+            Ok(count) => {
+                if count == 0 { return Err(Status::BadRequest); }
+                match request.push(&bytes, count) {
+                    Ok(true) => return Ok(request),
+                    Ok(false) => {}
+                    Err(status) => return Err(status),
+                }
+            }
+            Err(_) => return Err(Status::BadRequest),
+        }
+    }
+}
+
+pub async fn reply(stream: &mut TcpStream, response: &Response) -> Result<(), isize> {
+    stream.write_all(&response.bytes, response.len).await
+}

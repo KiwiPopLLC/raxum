@@ -1,0 +1,85 @@
+use raxum::{Param, Request, Response, Status};
+use rokio::net::TcpListener;
+use rokio::task::yield_now;
+use rokio::Runtime;
+
+// JSON is an application dependency. The router only handles bytes.
+async fn greet(name: Param) -> Response {
+    let mut message = [0u8; 136];
+    let prefix = b"Hello, ";
+    let mut i = 0usize;
+    while i < 7 {
+        message[i] = prefix[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < name.len {
+        message[i] = name.bytes[j];
+        i += 1;
+        j += 1;
+    }
+    message[i] = b'!';
+    let mut quoted = [0u8; 820];
+    let len = match ravel_json::quote(&message, i + 1, &mut quoted) {
+        Ok(len) => len,
+        Err(_) => return Response::error(Status::BadRequest),
+    };
+    let mut body = [0u8; 840];
+    let start = b"{\"message\":";
+    i = 0;
+    while i < 11 {
+        body[i] = start[i];
+        i += 1;
+    }
+    j = 0;
+    while j < len {
+        body[i] = quoted[j];
+        i += 1;
+        j += 1;
+    }
+    body[i] = b'}';
+    Response::json(&body, i + 1)
+}
+
+async fn handle(request: Request) -> Response {
+    match request.get(b"/hello/") {
+        Ok(name) => greet(name).await,
+        Err(status) => Response::error(status),
+    }
+}
+
+async fn worker(listener: &TcpListener) {
+    loop {
+        let mut stream = match listener.accept().await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let response = match raxum_rokio::receive(&mut stream).await {
+            Ok(request) => handle(request).await,
+            Err(status) => Response::error(status),
+        };
+        raxum_rokio::reply(&mut stream, &response).await;
+        yield_now().await;
+    }
+}
+
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) {
+        Ok(l) => l,
+        Err(_) => return 1,
+    };
+    match listener.local_port() {
+        Ok(port) => if !number(port) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    match Runtime::new().spawn(worker(&listener)).block_on(worker(&listener)) {
+        Ok(()) => 4,
+        Err(_) => 5,
+    }
+}
