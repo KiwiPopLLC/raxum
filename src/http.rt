@@ -4,7 +4,7 @@ use crate::extract::Param;
 #[derive(Drop)]
 pub enum Status {
     BadRequest, NotFound, MethodNotAllowed, Allow(u16), TooLarge, PayloadTooLarge,
-    UnsupportedMediaType, ExpectationFailed, Internal,
+    UnsupportedMediaType, ExpectationFailed, UnprocessableEntity, Internal,
 }
 
 pub struct Method {}
@@ -151,6 +151,7 @@ impl Request {
         self.headers = i;
         let mut length = false;
         let mut host = false;
+        let mut content_type = false;
         while i < self.head - 2 {
             let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, b"Content-Length") {
@@ -164,6 +165,9 @@ impl Request {
                     if self.body_len > 4096 { return Err(Status::PayloadTooLarge); }
                     j += 1;
                 }
+            } else if same(&self.bytes, i, h.colon, b"Content-Type") {
+                if content_type { return Err(Status::BadRequest); }
+                content_type = true;
             } else if same(&self.bytes, i, h.colon, b"Transfer-Encoding") {
                 return Err(Status::BadRequest);
             } else if same(&self.bytes, i, h.colon, b"Expect") {

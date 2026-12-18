@@ -1,6 +1,6 @@
 //! Small owned values. Percent decoding is applied after splitting on delimiters.
 pub use crate::http::Request;
-use crate::http::{Method, Status, same};
+use crate::http::{Method, Status, same, token};
 
 #[derive(Drop)]
 pub struct Param {
@@ -63,6 +63,27 @@ impl Param {
         true
     }
 
+    /// Match a media type without its parameters. Allow a structured suffix
+    /// such as "+json" only when the caller requests that behavior.
+    pub fn is_media_type<const N: usize, const M: usize>(
+        &self, major: &[u8; N], subtype: &[u8; M], suffix: bool,
+    ) -> bool {
+        if self.len > 128 || N == 0 || M == 0 || N >= self.len || self.bytes[N] != b'/'
+            || !same(&self.bytes, 0, N, major) { return false; }
+        let start = N + 1;
+        let mut end = start;
+        while end < self.len && token(self.bytes[end]) {
+            if self.bytes[end] == b'*' { return false; }
+            end += 1;
+        }
+        let mut i = end;
+        while i < self.len && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
+        if i < self.len && self.bytes[i] != b';' { return false; }
+        same(&self.bytes, start, end, subtype) || (suffix && M < end - start
+            && end - M > start + 1 && self.bytes[end - M - 1] == b'+'
+            && same(&self.bytes, end - M, end, subtype))
+    }
+
     pub fn as_u32(&self) -> Result<u32, Status> {
         if self.len == 0 || self.len > 128 { return Err(Status::BadRequest); }
         let mut i = 0usize;
@@ -117,9 +138,7 @@ impl Request {
         let media = match self.header(b"Content-Type") {
             Ok(p) => p, Err(_) => return Err(Status::UnsupportedMediaType),
         };
-        let mut end = 0usize;
-        while end < media.len && media.bytes[end] != 59 { end += 1; }
-        if !same(&media.bytes, 0, end, b"application/x-www-form-urlencoded") {
+        if !media.is_media_type(b"application", b"x-www-form-urlencoded", false) {
             return Err(Status::UnsupportedMediaType);
         }
         field(self, self.head, self.head + self.body_len, key)

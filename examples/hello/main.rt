@@ -1,9 +1,14 @@
 use raxum::{Param, Request, Response, Router, Status};
 use raxum::routing::{get, post};
 use raxum::response::{Redirect, IntoResponse};
+use raxum_json::Json;
+use ravel::{Serialize, Deserialize};
 use rokio::net::TcpListener;
 use rokio::task::yield_now;
 use rokio::runtime::Runtime;
+
+#[derive(Serialize, Deserialize)]
+struct Item { id: u32, active: bool }
 
 // JSON is an application dependency. The router only handles bytes.
 async fn greet(name: Param) -> Response {
@@ -73,6 +78,10 @@ async fn handle(app: &Router, request: &Request) -> Response {
                 Err(status) => status.into_response(),
             }
         }
+        7 => match Json::<Item>::from_request(request) {
+            Ok(item) => item.into_response(),
+            Err(e) => e.into_response(),
+        },
         _ => Response::error(Status::Internal),
     }
 }
@@ -105,6 +114,7 @@ pub fn router() -> Router {
         .route(b"/header", get(4))
         .route(b"/redirect", get(5))
         .route(b"/body", post(6))
+        .route(b"/json", post(7))
 }
 
 fn main() -> u8 {

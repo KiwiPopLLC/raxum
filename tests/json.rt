@@ -1,0 +1,56 @@
+use raxum::{Request, Status};
+use raxum::response::IntoResponse;
+use raxum_json::{Json, JsonRejection};
+use ravel::{Serialize, Deserialize};
+use ravel_json::Document;
+
+#[derive(Serialize, Deserialize)]
+struct Input { id: u8 }
+
+fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
+    let mut request = Request::new();
+    match request.push(wire, N) { Ok(true) => {}, _ => return false }
+    let response = match Json::<Input>::from_request(&request) {
+        Ok(Json(item)) => {
+            if item.id != 7 { return false; }
+            Json(item).into_response()
+        }
+        Err(e) => e.into_response(),
+    };
+    if response.len < 12 { return false; }
+    let code = (response.bytes[9] as u16 - 48) * 100
+        + (response.bytes[10] as u16 - 48) * 10 + response.bytes[11] as u16 - 48;
+    if code != expected { return false; }
+    if code == 200 {
+        let bytes = b"Content-Type: application/json\r\n\r\n{\"id\":7}";
+        let mut i = 0usize;
+        if response.len < 42 { return false; }
+        while i < 42 {
+            if response.bytes[response.len - 42 + i] != bytes[i] { return false; }
+            i += 1;
+        }
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 200) { return 1; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: Application/Vnd.Api+JSON ; charset=utf-8\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 200) { return 2; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}", 415) { return 3; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: text/json\r\n\r\n", 415) { return 4; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/+json\r\n\r\n", 415) { return 5; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/jsonp\r\n\r\n", 415) { return 6; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n{", 400) { return 7; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", 422) { return 8; }
+    if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"id\":256}", 422) { return 9; }
+    let mut req = Request::new();
+    let duplicate = b"POST / HTTP/1.0\r\nContent-Type: application/json\r\ncontent-type: text/plain\r\n\r\n";
+    match req.push(duplicate, 77) {
+        Err(Status::BadRequest) => {}, _ => return 10,
+    }
+    let mut small = Document::<1, 1>::new();
+    match Json::<Input>::from_bytes(b"{\"id\":7}", 8, &mut small) {
+        Err(JsonRejection::Capacity(_)) => {}, _ => return 11,
+    }
+    0
+}
