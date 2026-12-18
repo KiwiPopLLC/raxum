@@ -196,7 +196,7 @@ impl<'a> MatchedPath<'a> {
 #[derive(Copy)]
 pub enum RouteError { InvalidPattern, Conflict, Capacity }
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub struct Router {
     routes: [Route; 16],
     len: usize,

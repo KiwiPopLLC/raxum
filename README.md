@@ -1,7 +1,7 @@
 # Raxum
 
 Raxum is an experimental HTTP router for [Rattle](https://github.com/anthropics/rattle).
-The [hello example](examples/hello/main.rt) runs two asynchronous workers on
+The [hello example](examples/hello/main.rt) runs concurrent connections on
 [Rokio](https://github.com/KiwiPopLLC/rokio) and uses
 [Ravel JSON](https://github.com/KiwiPopLLC/ravel-json) to escape a greeting.
 
@@ -28,7 +28,7 @@ let app = Router::new()
 Check `app.validate()` before serving. Use `app.recognize(&request)` and match
 the resulting `handler` ID to call an async function. Explicit `u16` IDs let
 handlers keep distinct Rattle future types. The [example](examples/hello/main.rt)
-shows the whole dispatch loop with optional JSON.
+shows the dispatch function with optional JSON.
 
 - Combine `get`, `head`, `post`, `put`, `patch`, `delete`, `options`, `trace`
   and `any` on a single path. GET supplies a default HEAD handler.
@@ -44,6 +44,55 @@ shows the whole dispatch loop with optional JSON.
 - The inline table holds 16 distinct paths, 128 bytes and 30 segments per
   pattern. Unmatched paths and methods have separate errors. A failed builder
   retains its first error and refuses dispatch.
+
+## Serving requests
+
+```rattle
+use raxum::{Router, Request, Response, Status};
+use raxum::routing::get;
+use rokio::net::TcpListener;
+
+async fn respond(app: Router, request: Request, version: u32) -> Response {
+    match app.recognize(&request) {
+        Ok(route) => {
+            if route.handler == 1 && version == 2 { return Response::text(b"v2", 2); }
+            Response::error(Status::Internal)
+        }
+        Err(status) => Response::error(status),
+    }
+}
+
+async fn run(listener: &TcpListener) -> Result<(), isize> {
+    let service = Router::new().route(b"/version", get(1))
+        .with_state(2u32).handler(respond);
+    raxum_rokio::serve(listener, service).await
+}
+```
+
+The handler takes an owned router, request and copy of the application
+state. It returns a future that produces a response. State must implement
+`Copy` and `Drop`. Each connection gets its own copy of the route table.
+Handler futures and state must be `'static` when using the Rokio adapter.
+The core service can also be called directly with `service.call(request).await`.
+
+Add up to eight synchronous middleware layers with `.layer(...)`.
+`middleware::from_fn` accepts a request guard returning `Result<(), Response>`.
+An error supplies the response and skips the handler and inner layers.
+`middleware::map_response` transforms responses on the way out. The last
+layer added is the outermost. The service suppresses HEAD bodies after
+applying response maps. Validation returns `-28` for too many layers and
+`-22` for invalid routes.
+
+`raxum_rokio::serve` spawns up to twelve connections in a Rokio
+`JoinSet`. When all slots are busy, the accept loop waits for a completion.
+The receive, handler and write phases each have a ten-second timeout.
+Dropping the server requests cancellation of outstanding jobs. For a
+graceful stop, await `raxum_rokio::serve_with_graceful_shutdown(listener,
+service, signal)`. A signal future returning `()` stops accepts and waits
+for accepted requests to finish. The caller retains the listener. The
+signal can wait on up to three additional file descriptors with this
+driver. The [service test](integration/service.rt) exercises the shutdown
+sequence, guard rejection, response mapping and typed state.
 
 ## Requests and responses
 
@@ -107,7 +156,7 @@ one origin-form request per connection. It permits missing Host for local
 fixtures and rejects duplicate Host, duplicate Content-Length, Expect and
 transfer codings. Head and body each have a 4,096-byte limit. Responses
 fit 2,048 bytes including headers. Keep-alive, streaming bodies, TLS, HTTP/2,
-WebSockets, middleware and automatic handler argument extraction remain open.
+WebSockets, async middleware and automatic handler argument extraction remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
 `ravel-json`. The [router tests](tests/main.rt) cover path precedence,
@@ -139,6 +188,8 @@ status means the tests passed. Stage 0 does not verify source contracts
 or borrowing. Use trusted local fixtures only.
 
 Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
-Use [crates-http](crates-http) for the two-worker loopback tests.
+Use [crates-http](crates-http) for the HTTP loopback tests and
+[crates-service](crates-service) for the concurrent shutdown test.
+Both need a sibling Rokio checkout with `task::JoinSet`.
 Use [crates-hello](crates-hello) as the manifest for the network example.
 The executable prints its chosen loopback port and serves until stopped.

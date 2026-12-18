@@ -77,8 +77,10 @@ impl Response {
     }
 
     /// Retain the representation length on HEAD and suppress its bytes.
-    pub fn for_request(mut self, req: &Request) -> Response {
-        if req.method() == Method::HEAD {
+    pub fn for_request(self, req: &Request) -> Response { self.for_method(req.method()) }
+
+    pub fn for_method(mut self, method: u8) -> Response {
+        if method == Method::HEAD {
             let mut i = 3usize;
             while i < self.len && i < 2048 {
                 if self.bytes[i-3] == 13 && self.bytes[i-2] == 10 && self.bytes[i-1] == 13 && self.bytes[i] == 10 {
