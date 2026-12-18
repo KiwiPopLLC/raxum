@@ -11,32 +11,75 @@ Host: localhost
 ```
 
 Returns `{"message":"Hello, Kiwi!"}` with status 200. Unknown paths return
-404. Other methods on a matching path return 405 with `Allow: GET`.
+404. A method mismatch returns 405 with an Allow header for the chosen path.
 
-## Library boundaries
+## Routing
 
-- [raxum](src/lib.rt) consumes borrowed byte chunks with `Request::push`.
-  Call `request.get(b"/hello/")` on a complete request to extract a single
-  percent-decoded path segment. Query strings are excluded. A matched
-  parameter owns its bytes. `Response::json` frames an already encoded body.
-  The core depends on neither a JSON implementation nor a runtime.
-- [raxum_rokio](transport/lib.rt) reads and writes through a borrowed Rokio
-  stream. The handler owns the request. Dropping the worker releases the
-  connection. A canceled write can leave a partial response.
-- The example supplies the asynchronous handler and the optional JSON
-  dependency. Tracing and error libraries are not required.
+```rust
+use raxum::Router;
+use raxum::routing::{get, post};
 
-Only use trusted loopback input. This is a small HTTP/1.0 and HTTP/1.1
-request-line parser, not a general HTTP server. It accepts one request per
-connection, ignores headers after detecting the terminator, and does not
-process request bodies. There are no TLS, keep-alive or slow-client timeouts.
-The request head fits 4,096 bytes and the decoded parameter fits 128 bytes.
-The 2,048-byte response limit includes headers.
+let app = Router::new()
+    .route(b"/hello/{name}", get(1))
+    .route(b"/hello", get(2).post(3))
+    .route(b"/body", post(4));
+```
+
+Check `app.validate()` before serving. Use `app.recognize(&request)` and match
+the resulting `handler` ID to call an async function. Explicit `u16` IDs let
+handlers keep distinct Rattle future types. The [example](examples/hello/main.rt)
+shows the whole dispatch loop with optional JSON.
+
+- Combine `get`, `head`, `post`, `put`, `patch`, `delete`, `options`, `trace`
+  and `any` on a single path. GET supplies a default HEAD handler.
+  Call `response.for_request(&request)` to omit the HEAD body.
+- Static segments take precedence over `{name}`, then a final nonempty
+  `{*tail}`. The router chooses the path before the method. Retrieve named
+  captures with `matched.path(b"name")`. Escaped slashes decode after matching.
+- `merge` combines routers. `nest` prefixes child routes and maps a child
+  root to the prefix itself. Nested routers use the parent's fallback.
+  Configure `fallback` and `method_not_allowed_fallback` at the top level.
+  Duplicate methods, ambiguous captures, invalid patterns, nested custom
+  fallbacks and capacity errors fail validation.
+- The inline table holds 16 distinct paths, 128 bytes and 30 segments per
+  pattern. Unmatched paths and methods have separate errors. A failed builder
+  retains its first error and refuses dispatch.
+
+## Requests and responses
+
+`Request::push` consumes borrowed chunks until a complete head and declared
+body arrive. The request exposes `method()`, case-insensitive `header`, `query`,
+`form` and binary `body` access. A query or form lookup returns the first
+matching field. URL decoding treats a plus as a space for query strings and
+forms. Each extracted `Param` owns up to 128 bytes and can be compared with
+`is` or converted using the checked decimal `as_u32`. The original
+`request.get(prefix)` helper still matches one segment.
+
+Use `Response::text`, `html`, `json`, a redirect from `response::Redirect` or
+`Response::builder().status(201).header(b"X-Mode", b"echo").body(b"ok", 2)`.
+The builder supplies framing. Invalid field names, control characters,
+reserved framing headers and overflow produce a 500 response.
+`response::IntoResponse` converts a status or completed response.
+
+The core is independent of the runtime and JSON codec. The
+[Rokio transport](transport/lib.rt) borrows the stream for each read and
+write. Dropping a worker releases its connection. A canceled write can leave
+a partial response.
+
+## Limits and tests
+
+Use trusted loopback input only. The HTTP/1.0 and HTTP/1.1 parser handles
+one origin-form request per connection. It permits missing Host for local
+fixtures and rejects duplicate Host, duplicate Content-Length, Expect and
+transfer codings. Head and body each have a 4,096-byte limit. Responses
+fit 2,048 bytes including headers. Keep-alive, streaming bodies, TLS, HTTP/2,
+WebSockets, middleware and automatic handler argument extraction remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
-`ravel-json`. The [router tests](tests/main.rt) exercise fragmented input
-and path selection. The [HTTP tests](tests/server.py) start a temporary
-server and check concurrency, Unicode, escaped names, bounds and status codes.
+`ravel-json`. The [router tests](tests/main.rt) cover path precedence,
+composition, conflicts and invalid responses. The [HTTP tests](tests/server.py)
+check interleaved connections, methods, headers, escaped Unicode, form and
+binary bodies, truncated input and ambiguous framing.
 
 ## Reproduce the checks
 

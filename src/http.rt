@@ -1,0 +1,203 @@
+//! One HTTP/1.x request per connection. Only explicit-length bodies are accepted.
+use crate::extract::Param;
+
+#[derive(Drop)]
+pub enum Status {
+    BadRequest, NotFound, MethodNotAllowed, Allow(u16), TooLarge, PayloadTooLarge,
+    UnsupportedMediaType, ExpectationFailed, Internal,
+}
+
+pub struct Method {}
+impl Method {
+    pub const GET: u8 = 0;
+    pub const HEAD: u8 = 1;
+    pub const POST: u8 = 2;
+    pub const PUT: u8 = 3;
+    pub const PATCH: u8 = 4;
+    pub const DELETE: u8 = 5;
+    pub const OPTIONS: u8 = 6;
+    pub const TRACE: u8 = 7;
+    pub const OTHER: u8 = 8;
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub(crate) bytes: [u8; 8192],
+    used: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) uri_end: usize,
+    headers: usize,
+    pub(crate) head: usize,
+    pub(crate) body_len: usize,
+    method: u8,
+    pub(crate) complete: bool,
+    failed: bool,
+}
+
+pub(crate) fn token(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9')
+        || b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46
+        || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+pub(crate) fn lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+pub(crate) fn same<const N: usize, const M: usize>(data: &[u8; N], start: usize,
+                                                 end: usize, key: &[u8; M]) -> bool {
+    if start > end || end > N || end - start != M { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if lower(data[start + i]) != lower(key[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+struct Header { colon: usize, start: usize, end: usize, next: usize }
+
+impl Request {
+    pub fn new() -> Request {
+        Request {
+            bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
+            body_len: 0, method: Method::OTHER, complete: false, failed: false,
+        }
+    }
+
+    /// Feed a checked prefix. A parse error permanently invalidates this request.
+    pub fn push<const N: usize>(&mut self, chunk: &[u8; N], n: usize) -> Result<bool, Status> {
+        if self.failed || n > N { self.failed = true; return Err(Status::BadRequest); }
+        let mut i = 0usize;
+        while i < n && !self.complete {
+            if self.head == 0 && self.used == 4096 {
+                self.failed = true;
+                return Err(Status::TooLarge);
+            }
+            self.bytes[self.used] = chunk[i];
+            self.used += 1;
+            let k = self.used;
+            if self.head == 0 && k >= 4 && self.matches(k - 4, b"\r\n\r\n") {
+                self.head = k;
+                if let Err(status) = self.parse_head() {
+                    self.failed = true;
+                    return Err(status);
+                }
+            }
+            self.complete = self.head != 0 && k == self.head + self.body_len;
+            i += 1;
+        }
+        Ok(self.complete)
+    }
+
+    pub(crate) fn matches<const N: usize>(&self, start: usize, value: &[u8; N]) -> bool {
+        if start > self.used || N > self.used - start { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.bytes[start + i] != value[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    fn header_at(&self, from: usize) -> Result<Header, Status> {
+        let mut i = from;
+        while i < self.head && token(self.bytes[i]) { i += 1; }
+        if i == from || i >= self.head || self.bytes[i] != 58 { return Err(Status::BadRequest); }
+        let colon = i;
+        i += 1;
+        while i < self.head && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
+        let start = i;
+        let mut end = start;
+        while i < self.head && self.bytes[i] != 13 {
+            let b = self.bytes[i];
+            if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
+            i += 1;
+            if b != 32 && b != 9 { end = i; }
+        }
+        if i + 1 >= self.head || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
+        Ok(Header { colon, start, end, next: i + 2 })
+    }
+
+    fn parse_head(&mut self) -> Result<(), Status> {
+        let mut i = 0usize;
+        while i < self.head && token(self.bytes[i]) { i += 1; }
+        if i == 0 || i >= self.head || self.bytes[i] != 32 { return Err(Status::BadRequest); }
+        self.method = if self.matches(0, b"GET ") { Method::GET }
+            else if self.matches(0, b"HEAD ") { Method::HEAD }
+            else if self.matches(0, b"POST ") { Method::POST }
+            else if self.matches(0, b"PUT ") { Method::PUT }
+            else if self.matches(0, b"PATCH ") { Method::PATCH }
+            else if self.matches(0, b"DELETE ") { Method::DELETE }
+            else if self.matches(0, b"OPTIONS ") { Method::OPTIONS }
+            else if self.matches(0, b"TRACE ") { Method::TRACE }
+            else { Method::OTHER };
+        i += 1;
+        if i >= self.head || self.bytes[i] != b'/' { return Err(Status::BadRequest); }
+        self.start = i;
+        while i < self.head && self.bytes[i] != 32 {
+            let b = self.bytes[i];
+            if b < 33 || b == 127 || b == b'#' { return Err(Status::BadRequest); }
+            if b == b'?' && self.end == 0 { self.end = i; }
+            i += 1;
+        }
+        if self.end == 0 { self.end = i; }
+        self.uri_end = i;
+        if !self.matches(i, b" HTTP/1.1\r\n") && !self.matches(i, b" HTTP/1.0\r\n") {
+            return Err(Status::BadRequest);
+        }
+        i += 11;
+        self.headers = i;
+        let mut length = false;
+        let mut host = false;
+        while i < self.head - 2 {
+            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+            if same(&self.bytes, i, h.colon, b"Content-Length") {
+                if length || h.start == h.end { return Err(Status::BadRequest); }
+                length = true;
+                let mut j = h.start;
+                while j < h.end {
+                    let b = self.bytes[j];
+                    if b < 48 || b > 57 { return Err(Status::BadRequest); }
+                    self.body_len = self.body_len * 10 + (b - 48) as usize;
+                    if self.body_len > 4096 { return Err(Status::PayloadTooLarge); }
+                    j += 1;
+                }
+            } else if same(&self.bytes, i, h.colon, b"Transfer-Encoding") {
+                return Err(Status::BadRequest);
+            } else if same(&self.bytes, i, h.colon, b"Expect") {
+                return Err(Status::ExpectationFailed);
+            } else if same(&self.bytes, i, h.colon, b"Host") {
+                if host || h.start == h.end { return Err(Status::BadRequest); }
+                host = true;
+            }
+            i = h.next;
+        }
+        if i != self.head - 2 { return Err(Status::BadRequest); }
+        Ok(())
+    }
+
+    pub fn method(&self) -> u8 { self.method }
+
+    pub fn header<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        let mut i = self.headers;
+        while i < self.head - 2 {
+            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+            if same(&self.bytes, i, h.colon, name) {
+                return Param::raw(&self.bytes, h.start, h.end);
+            }
+            i = h.next;
+        }
+        Err(Status::BadRequest)
+    }
+
+    pub fn body<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        if self.body_len > N { return Err(Status::PayloadTooLarge); }
+        let mut i = 0usize;
+        while i < self.body_len { out[i] = self.bytes[self.head + i]; i += 1; }
+        Ok(self.body_len)
+    }
+}

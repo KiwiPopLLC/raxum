@@ -1,0 +1,127 @@
+//! Small owned values. Percent decoding is applied after splitting on delimiters.
+pub use crate::http::Request;
+use crate::http::{Method, Status, same};
+
+#[derive(Drop)]
+pub struct Param {
+    pub bytes: [u8; 128],
+    pub len: usize,
+}
+
+#[total]
+fn nibble(b: u8) -> u8
+    ensures { result ≤ 16 }
+{
+    if b >= b'0' && b <= b'9' { b - b'0' }
+    else if b >= b'a' && b <= b'f' { b - b'a' + 10 }
+    else if b >= b'A' && b <= b'F' { b - b'A' + 10 }
+    else { 16 }
+}
+
+impl Param {
+    pub(crate) fn raw<const N: usize>(bytes: &[u8; N], from: usize, end: usize) -> Result<Param, Status> {
+        if from > end || end > N { return Err(Status::BadRequest); }
+        if end - from > 128 { return Err(Status::TooLarge); }
+        let mut out = Param { bytes: [0u8; 128], len: 0 };
+        while out.len < end - from {
+            out.bytes[out.len] = bytes[from + out.len];
+            out.len += 1;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode(req: &Request, from: usize, end: usize, form: bool) -> Result<Param, Status> {
+        let mut i = from;
+        let mut out = Param { bytes: [0u8; 128], len: 0 };
+        while i < end {
+            let mut b = req.bytes[i];
+            if b == b'%' {
+                if end - i < 3 { return Err(Status::BadRequest); }
+                let high = nibble(req.bytes[i + 1]);
+                let low = nibble(req.bytes[i + 2]);
+                if high >= 16 || low >= 16 { return Err(Status::BadRequest); }
+                b = high * 16 + low;
+                i += 2;
+            } else if form && b == b'+' {
+                b = 32;
+            }
+            if out.len == 128 { return Err(Status::TooLarge); }
+            out.bytes[out.len] = b;
+            out.len += 1;
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn is<const N: usize>(&self, expected: &[u8; N]) -> bool {
+        if self.len != N || N > 128 { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.bytes[i] != expected[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn as_u32(&self) -> Result<u32, Status> {
+        if self.len == 0 || self.len > 128 { return Err(Status::BadRequest); }
+        let mut i = 0usize;
+        let mut n = 0u32;
+        while i < self.len {
+            let b = self.bytes[i];
+            if b < 48 || b > 57 || n > 429496729 || (n == 429496729 && b > 53) {
+                return Err(Status::BadRequest);
+            }
+            n = n * 10 + (b - 48) as u32;
+            i += 1;
+        }
+        Ok(n)
+    }
+}
+
+fn field<const N: usize>(req: &Request, start: usize, end: usize, key: &[u8; N]) -> Result<Param, Status> {
+    let mut i = start;
+    while i < end {
+        let first = i;
+        while i < end && req.bytes[i] != 61 && req.bytes[i] != 38 { i += 1; }
+        let name = match Param::decode(req, first, i, true) { Ok(p) => p, Err(e) => return Err(e) };
+        if i < end && req.bytes[i] == 61 { i += 1; }
+        let value = i;
+        while i < end && req.bytes[i] != 38 { i += 1; }
+        if name.is(key) { return Param::decode(req, value, i, true); }
+        i += 1;
+    }
+    Err(Status::BadRequest)
+}
+
+impl Request {
+    /// Compatibility helper for GET plus a single path segment.
+    pub fn get<const N: usize>(&self, prefix: &[u8; N]) -> Result<Param, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        if N >= self.end - self.start || !self.matches(self.start, prefix) { return Err(Status::NotFound); }
+        let mut i = self.start + N;
+        while i < self.end {
+            if self.bytes[i] == b'/' { return Err(Status::NotFound); }
+            i += 1;
+        }
+        if self.method() != Method::GET { return Err(Status::MethodNotAllowed); }
+        Param::decode(self, self.start + N, self.end, false)
+    }
+
+    pub fn query<const N: usize>(&self, key: &[u8; N]) -> Result<Param, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        field(self, self.end + 1, self.uri_end, key)
+    }
+
+    pub fn form<const N: usize>(&self, key: &[u8; N]) -> Result<Param, Status> {
+        let media = match self.header(b"Content-Type") {
+            Ok(p) => p, Err(_) => return Err(Status::UnsupportedMediaType),
+        };
+        let mut end = 0usize;
+        while end < media.len && media.bytes[end] != 59 { end += 1; }
+        if !same(&media.bytes, 0, end, b"application/x-www-form-urlencoded") {
+            return Err(Status::UnsupportedMediaType);
+        }
+        field(self, self.head, self.head + self.body_len, key)
+    }
+}
