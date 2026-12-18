@@ -1,0 +1,3 @@
+core ../rokio/bootstrap/core/lib.rt
+raxum src/lib.rt core
+app tests/main.rt core raxum

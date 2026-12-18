@@ -1,0 +1,91 @@
+//! Native loopback checks against the public hello application.
+use rokio::net::{TcpListener, TcpStream};
+use rokio::runtime::Runtime;
+use rokio::time::timeout;
+
+fn contains<const N: usize>(buf: &[u8; 2048], len: usize, part: &[u8; N]) -> bool {
+    let mut i = 0usize;
+    while i + N <= len {
+        let mut j = 0usize;
+        while j < N && buf[i+j] == part[j] { j += 1; }
+        if j == N { return true; }
+        i += 1;
+    }
+    false
+}
+
+async fn exchange<const N: usize, const M: usize>(
+    port: u16, request: &[u8; N], expected: u16, snippet: &[u8; M],
+) -> bool {
+    let mut remote = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return false };
+    if let Err(_) = remote.write_all(request, N).await { return false; }
+    if let Err(_) = remote.shutdown().await { return false; }
+    let mut received = [0u8; 2048];
+    let mut scratch = [0u8; 97];
+    let mut len = 0usize;
+    loop {
+        let n = match remote.read(&mut scratch).await { Ok(n) => n, Err(_) => return false };
+        if n == 0 { break; }
+        if n > 2048 - len { return false; }
+        let mut i = 0usize;
+        while i < n { received[len + i] = scratch[i]; i += 1; }
+        len += n;
+    }
+    if len < 12 || !contains(&received, len, b"HTTP/1.1 ") { return false; }
+    let status = (received[9] as u16 - 48) * 100 + (received[10] as u16 - 48) * 10
+        + (received[11] as u16 - 48);
+    if status != expected || !contains(&received, len, snippet) { return false; }
+    if request[0] == b'H' {
+        return received[len-4] == 13 && received[len-3] == 10
+            && received[len-2] == 13 && received[len-1] == 10;
+    }
+    true
+}
+
+async fn checks(port: u16) -> u8 {
+    let mut idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 1 };
+    if let Err(_) = idle.write_all(b"GET /hello/Ki", 13).await { return 2; }
+    if !exchange(port, b"GET /hello/Kiwi HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, b"{\"message\":\"Hello, Kiwi!\"}").await { return 3; }
+    if !exchange(port, b"GET /hello/%22%5C%20%F0%9F%90%B6 HTTP/1.0\r\n\r\n", 200, b"{\"message\":\"Hello, \\\"\\\\ \xf0\x9f\x90\xb6!\"}").await { return 4; }
+    if !exchange(port, b"GET /hello?name=Kiwi+%26+Lychee HTTP/1.0\r\n\r\n", 200, b"{\"message\":\"Hello, Kiwi & Lychee!\"}").await { return 5; }
+    if !exchange(port, b"GET /hello/a%2Fb HTTP/1.0\r\n\r\n", 200, b"{\"message\":\"Hello, a/b!\"}").await { return 6; }
+    if !exchange(port, b"GET /hello/%XY HTTP/1.0\r\n\r\n", 400, b"Connection: close").await { return 7; }
+    if !exchange(port, b"GET /hello/%FF HTTP/1.0\r\n\r\n", 400, b"Connection: close").await { return 8; }
+    if !exchange(port, b"GET /hello?name=%xy HTTP/1.0\r\n\r\n", 400, b"Connection: close").await { return 9; }
+    if !exchange(port, b"GET /hello/ HTTP/1.0\r\n\r\n", 404, b"Connection: close").await { return 10; }
+    if !exchange(port, b"GET /hello/a/b HTTP/1.0\r\n\r\n", 404, b"Connection: close").await { return 11; }
+    if !exchange(port, b"POST /other HTTP/1.0\r\n\r\n", 404, b"Connection: close").await { return 12; }
+    if !exchange(port, b"GET /hello/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.0\r\n\r\n", 431, b"Connection: close").await { return 13; }
+    if !exchange(port, b"POST /hello/Kiwi HTTP/1.0\r\n\r\n", 405, b"Allow: GET, HEAD\r\n").await { return 14; }
+    if !exchange(port, b"DELETE /hello HTTP/1.0\r\n\r\n", 405, b"Allow: GET, HEAD, POST\r\n").await { return 15; }
+    if !exchange(port, b"GET /redirect HTTP/1.0\r\n\r\n", 307, b"Location: /hello/world\r\n").await { return 16; }
+    if !exchange(port, b"GET /header HTTP/1.0\r\nX-Label:  yes \t\r\n\r\n", 200, b"\r\n\r\nyes").await { return 17; }
+    if !exchange(port, b"HEAD /hello/Kiwi HTTP/1.0\r\n\r\n", 200, b"Content-Length: 26\r\n").await { return 18; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nContent-Length: 5\r\n\r\nab\0cd", 201, b"\r\n\r\nab\0cd").await { return 19; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nContent-Length: 6\r\n\r\nshort", 400, b"Connection: close").await { return 20; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n", 400, b"Connection: close").await { return 21; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n", 400, b"Connection: close").await { return 22; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", 400, b"Connection: close").await { return 23; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n", 400, b"Connection: close").await { return 24; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nHost: twice\r\n\r\n", 400, b"Connection: close").await { return 25; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nx : value\r\n\r\n", 400, b"Connection: close").await { return 26; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nfold: start\r\n rest\r\n\r\n", 400, b"Connection: close").await { return 27; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", 417, b"Connection: close").await { return 28; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nContent-Length: 4097\r\n\r\n", 413, b"Connection: close").await { return 29; }
+    if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 415, b"Connection: close").await { return 30; }
+    if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 200, b"{\"message\":\"Hello, A&B C!\"}").await { return 31; }
+    let end = b"wi HTTP/1.0\r\n\r\n";
+    if let Err(_) = idle.write_all(end, 15).await { return 40; }
+    let mut buf = [0u8; 256];
+    match idle.read(&mut buf).await { Ok(n) => if n == 0 { 41 } else { 0 }, Err(_) => 42 }
+}
+
+fn main() -> u8 {
+    let app = hello::router();
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 43 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 44 };
+    match Runtime::new().spawn(hello::worker(&listener, &app))
+        .spawn(hello::worker(&listener, &app)).block_on(timeout(10000, checks(port))) {
+        Ok(Ok(n)) => n, _ => 45,
+    }
+}
