@@ -77,7 +77,7 @@ async fn handle(app: &Router, request: &Request) -> Response {
     }
 }
 
-async fn worker(listener: &TcpListener, app: &Router) {
+pub async fn worker(listener: &TcpListener, app: &Router) {
     loop {
         let mut stream = match listener.accept().await {
             Ok(s) => s,
@@ -98,13 +98,17 @@ fn number(n: u16) -> bool {
     byte(b'0' + (n % 10) as u8)
 }
 
-fn main() -> u8 {
-    let app = Router::new()
+pub fn router() -> Router {
+    Router::new()
         .route(b"/hello/{name}", get(1))
         .route(b"/hello", get(2).post(3))
         .route(b"/header", get(4))
         .route(b"/redirect", get(5))
-        .route(b"/body", post(6));
+        .route(b"/body", post(6))
+}
+
+fn main() -> u8 {
+    let app = router();
     if let Err(_) = app.validate() { return 6; }
     let listener = match Runtime::new().block_on(TcpListener::bind(0)) {
         Ok(Ok(l)) => l,
