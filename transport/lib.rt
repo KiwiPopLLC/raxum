@@ -23,3 +23,79 @@ pub async fn receive(stream: &mut TcpStream) -> Result<Request, Status> {
 pub async fn reply(stream: &mut TcpStream, response: &Response) -> Result<(), isize> {
     stream.write_all(&response.bytes, response.len).await
 }
+
+use core::Copy;
+use raxum::Service;
+use rokio::net::TcpListener;
+use rokio::time::timeout;
+
+async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>)
+    where S: Copy + Drop, F: Future<Output = Response> + Drop {
+    let response = match timeout(10000, receive(&mut stream)).await {
+        Ok(Ok(request)) => {
+            let method = request.method();
+            match timeout(10000, service.call(request)).await {
+                Ok(response) => response,
+                Err(_) => Response::builder().status(504).body(b"", 0).for_method(method),
+            }
+        }
+        Ok(Err(status)) => Response::error(status),
+        Err(_) => Response::builder().status(408).body(b"", 0),
+    };
+    timeout(10000, reply(&mut stream, &response)).await;
+}
+
+use core::Option::Some;
+use rokio::task::JoinSet;
+
+// At most twelve connections, one listener and up to three descriptors
+// from a shutdown future fit in one Rokio wait set.
+const LIMIT: usize = 12;
+
+async fn accept_loop<S, F>(listener: &TcpListener, service: &Service<S, F>, jobs: &mut JoinSet<()>)
+    -> Result<(), isize>
+    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+    if let Err(e) = service.validate() { return Err(e); }
+    loop {
+        if jobs.len() == LIMIT {
+            if let Some(Err(e)) = jobs.join_next().await { return Err(e.raw_os_error()); }
+            continue;
+        }
+        let incoming = if jobs.is_empty() {
+            listener.accept().await
+        } else {
+            // Collect completed tasks even when no client is connecting.
+            match rokio::future::select(jobs.join_next(), listener.accept(), true).await {
+                rokio::future::Either::First(joined) => {
+                    if let Some(Err(e)) = joined { return Err(e.raw_os_error()); }
+                    continue;
+                }
+                rokio::future::Either::Second(stream) => stream,
+            }
+        };
+        let stream = match incoming { Ok(s) => s, Err(e) => return Err(e) };
+        if let Err(e) = jobs.spawn(connection(stream, service.copy())) { return Err(e); }
+        rokio::task::yield_now().await;
+    }
+}
+
+pub async fn serve<S, F>(listener: &TcpListener, service: Service<S, F>) -> Result<(), isize>
+    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+    let mut jobs = JoinSet::new();
+    accept_loop(listener, &service, &mut jobs).await
+}
+
+pub async fn serve_with_graceful_shutdown<S, F, G>(listener: &TcpListener, service: Service<S, F>, shutdown: G)
+    -> Result<(), isize>
+    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
+          G: Future<Output = ()> + Drop {
+    let mut jobs = JoinSet::new();
+    match rokio::future::select(shutdown, accept_loop(listener, &service, &mut jobs), true).await {
+        rokio::future::Either::First(()) => {}
+        rokio::future::Either::Second(result) => return result,
+    }
+    while !jobs.is_empty() {
+        if let Some(Err(e)) = jobs.join_next().await { return Err(e.raw_os_error()); }
+    }
+    Ok(())
+}

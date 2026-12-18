@@ -1,0 +1,138 @@
+//! State, layer order, multiple slow clients and draining on shutdown.
+use core::Option::{None, Some};
+use raxum::{Request, Response, Router, Status};
+use raxum::routing::get;
+use raxum::middleware::{from_fn, map_response};
+use rokio::net::{TcpListener, TcpStream};
+use rokio::sync::oneshot;
+use rokio::time::timeout;
+
+fn gate(request: &Request) -> Result<(), Response> {
+    if let Ok(value) = request.header(b"x-mode") {
+        if value.is(b"open") { return Ok(()); }
+    }
+    Err(Response::builder().status(403).body(b"", 0))
+}
+
+fn rewrite(response: Response) -> Response {
+    if response.len >= 12 && response.bytes[9] == 52 && response.bytes[11] == 51 {
+        return Response::builder().status(202).body(b"guard", 5);
+    }
+    response
+}
+
+async fn handle(app: Router, request: Request, state: u32) -> Response {
+    rokio::task::yield_now().await;
+    if state != 42 { return Response::error(Status::Internal); }
+    match app.recognize(&request) {
+        Ok(m) => if m.handler == 1 { Response::text(b"state", 5) } else { Response::error(Status::Internal) },
+        Err(e) => Response::error(e),
+    }
+}
+
+async fn stop(receiver: oneshot::Receiver<'_, ()>) { receiver.await; }
+
+async fn begin(port: u16) -> Result<TcpStream, isize> {
+    let mut stream = match TcpStream::connect(port).await { Ok(s) => s, Err(e) => return Err(e) };
+    if let Err(e) = stream.write_all(b"GET /", 5).await { return Err(e); }
+    Ok(stream)
+}
+
+async fn finish(mut stream: TcpStream, allow: bool) -> bool {
+    if allow {
+        let end = b" HTTP/1.0\r\nX-Mode: open\r\n\r\n";
+        if let Err(_) = stream.write_all(end, 27).await { return false; }
+    } else {
+        if let Err(_) = stream.write_all(b" HTTP/1.0\r\n\r\n", 13).await { return false; }
+    }
+    let mut input = [0u8; 256];
+    let mut data = [0u8; 256];
+    let mut len = 0usize;
+    loop {
+        let n = match stream.read(&mut input).await { Ok(n) => n, Err(_) => return false };
+        if n == 0 { break; }
+        if n > 256 - len { return false; }
+        let mut i = 0usize;
+        while i < n { data[len] = input[i]; len += 1; i += 1; }
+    }
+    if len < 18 || data[9] != 50 || data[10] != 48 { return false; }
+    if allow {
+        if data[11] != 48 { return false; }
+    } else if data[11] != 50 { return false; }
+    let body = if allow { b"state" } else { b"guard" };
+    let mut j = 0usize;
+    while j < 5 {
+        if data[len - 5 + j] != body[j] { return false; }
+        j += 1;
+    }
+    true
+}
+
+async fn capacity(port: u16) -> u8 {
+    let mut held = [None, None, None, None, None, None, None, None, None, None, None, None];
+    let mut i = 0usize;
+    while i < 12 {
+        match begin(port).await { Ok(stream) => held[i] = Some(stream), Err(_) => return 20 }
+        i += 1;
+    }
+    let mut queued = match begin(port).await { Ok(s) => s, Err(_) => return 21 };
+    if let Err(_) = queued.write_all(b" HTTP/1.0\r\n\r\n", 13).await { return 22; }
+    // Every accepted connection is waiting for the rest of its request.
+    // The completed thirteenth request must remain in the kernel backlog.
+    let mut buf = [0u8; 256];
+    if let Ok(_) = timeout(30, queued.read(&mut buf)).await { return 23; }
+    let first = core::mem::replace(&mut held[0], None);
+    if let Some(stream) = first {
+        if !finish(stream, true).await { return 24; }
+    }
+    match timeout(1000, queued.read(&mut buf)).await {
+        Ok(Ok(n)) => if n == 0 { return 25; },
+        _ => return 26,
+    }
+    i = 1;
+    while i < 12 {
+        let current = core::mem::replace(&mut held[i], None);
+        if let Some(stream) = current {
+            if !finish(stream, true).await { return 27; }
+        }
+        i += 1;
+    }
+    0
+}
+
+async fn clients(port: u16, sender: oneshot::Sender<'_, ()>) -> u8 {
+    let limited = capacity(port).await;
+    if limited != 0 { return limited; }
+    let a = match begin(port).await { Ok(s) => s, Err(_) => return 1 };
+    let b = match begin(port).await { Ok(s) => s, Err(_) => return 2 };
+    let c = match begin(port).await { Ok(s) => s, Err(_) => return 3 };
+    let d = match begin(port).await { Ok(s) => s, Err(_) => return 4 };
+    // Completing the fourth connection demonstrates that the first three
+    // are already accepted. They must survive the shutdown notification.
+    if !finish(d, false).await { return 5; }
+    if let Err(_) = sender.send(()) { return 6; }
+    rokio::task::yield_now().await;
+    if !finish(c, true).await { return 7; }
+    if !finish(a, true).await { return 8; }
+    if !finish(b, false).await { return 9; }
+    0
+}
+
+async fn checks() -> u8 {
+    let mut invalid = Router::new().with_state(42u32).handler(handle);
+    let mut i = 0usize;
+    while i < 9 { invalid = invalid.layer(from_fn(gate)); i += 1; }
+    match invalid.validate() { Err(-28) => {}, _ => return 10 }
+    let app = Router::new().route(b"/", get(1)).with_state(42u32).handler(handle)
+        .layer(from_fn(gate)).layer(map_response(rewrite));
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 11 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 12 };
+    let mut storage = oneshot::Storage::new();
+    let (tx, rx) = match oneshot::channel(&mut storage) { Ok(pair) => pair, Err(_) => return 13 };
+    let server = raxum_rokio::serve_with_graceful_shutdown(&listener, app, stop(rx));
+    match rokio::join!(server, clients(port, tx)) { (Ok(()), n) => n, _ => 14 }
+}
+
+fn main() -> u8 {
+    match rokio::block_on(timeout(4000, checks())) { Ok(Ok(n)) => n, _ => 99 }
+}

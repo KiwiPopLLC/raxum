@@ -7,3 +7,5 @@ pub use extract::Param;
 pub use response::Response;
 pub mod routing;
 pub use routing::Router;
+pub mod middleware;
+pub use middleware::Service;

@@ -84,12 +84,15 @@ async fn checks(port: u16) -> u8 {
     match idle.read(&mut buf).await { Ok(n) => if n == 0 { 41 } else { 0 }, Err(_) => 42 }
 }
 
+async fn server(listener: &TcpListener) {
+    let app = hello::router().with_state(()).handler(hello::respond);
+    raxum_rokio::serve(listener, app).await;
+}
+
 fn main() -> u8 {
-    let app = hello::router();
     let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 43 };
     let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 44 };
-    match Runtime::new().spawn(hello::worker(&listener, &app))
-        .spawn(hello::worker(&listener, &app)).block_on(timeout(10000, checks(port))) {
+    match Runtime::new().spawn(server(&listener)).block_on(timeout(10000, checks(port))) {
         Ok(Ok(n)) => n, _ => 45,
     }
 }

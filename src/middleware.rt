@@ -1,0 +1,88 @@
+//! A typed async handler with synchronous request guards and response maps.
+use crate::{Request, Response, Router, Status};
+use core::Copy;
+
+fn pass(_: &Request) -> Result<(), Response> { Ok(()) }
+fn identity(response: Response) -> Response { response }
+
+#[derive(Copy)]
+pub struct Layer {
+    before: fn(&Request) -> Result<(), Response>,
+    after: fn(Response) -> Response,
+}
+impl Drop for Layer { fn drop(&mut self) {} }
+
+pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
+    Layer { before: check, after: identity }
+}
+pub fn map_response(map: fn(Response) -> Response) -> Layer {
+    Layer { before: pass, after: map }
+}
+
+#[derive(Copy, Drop)]
+pub struct WithState<S> { router: Router, state: S }
+
+impl Router {
+    pub fn with_state<S>(self, state: S) -> WithState<S> {
+        WithState { router: self, state }
+    }
+}
+
+impl<S> WithState<S> {
+    pub fn handler<F>(self, call: fn(Router, Request, S) -> F) -> Service<S, F> {
+        Service {
+            router: self.router, state: self.state, call,
+            layers: [Layer { before: pass, after: identity }; 8], len: 0,
+        }
+    }
+}
+
+pub struct Service<S, F> {
+    router: Router, state: S, call: fn(Router, Request, S) -> F,
+    layers: [Layer; 8], len: usize,
+}
+
+impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
+    pub fn layer(mut self, layer: Layer) -> Self {
+        if self.len < 8 { self.layers[self.len] = layer; }
+        if self.len <= 8 { self.len += 1; }
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), isize> {
+        if self.len > 8 { return Err(-28); }
+        match self.router.validate() { Ok(()) => Ok(()), Err(_) => Err(-22) }
+    }
+
+    pub fn copy(&self) -> Self {
+        Service { router: self.router, state: self.state, call: self.call,
+                  layers: self.layers, len: self.len }
+    }
+
+    // Last added is outermost. A rejected request bypasses all inner layers.
+    fn finish(&self, mut response: Response, start: usize, method: u8) -> Response {
+        let mut i = start;
+        while i < self.len {
+            let map = self.layers[i].after;
+            response = map(response);
+            i += 1;
+        }
+        response.for_method(method)
+    }
+
+    pub async fn call(&self, request: Request) -> Response {
+        if let Err(_) = self.validate() { return Response::error(Status::Internal); }
+        let method = request.method();
+        let mut i = self.len;
+        while i > 0 {
+            i -= 1;
+            let check = self.layers[i].before;
+            if let Err(response) = check(&request) { return self.finish(response, i + 1, method); }
+        }
+        let handler = self.call;
+        let response = handler(self.router, request, self.state).await;
+        self.finish(response, 0, method)
+    }
+}
+
+impl<S: Drop, F> Drop for Service<S, F> { fn drop(&mut self) {} }

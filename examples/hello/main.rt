@@ -48,6 +48,10 @@ async fn greet(name: Param) -> Response {
     Response::json(&body, i + 1)
 }
 
+pub async fn respond(app: Router, request: Request, _state: ()) -> Response {
+    handle(&app, &request).await
+}
+
 async fn handle(app: &Router, request: &Request) -> Response {
     let route = match app.recognize(request) {
         Ok(route) => route,
@@ -129,8 +133,9 @@ fn main() -> u8 {
         Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
         Err(_) => return 3,
     }
-    match Runtime::new().spawn(worker(&listener, &app)).block_on(worker(&listener, &app)) {
-        Ok(()) => 4,
-        Err(_) => 5,
+    let service = app.with_state(()).handler(respond);
+    match Runtime::new().block_on(raxum_rokio::serve(&listener, service)) {
+        Ok(Ok(())) => 4,
+        _ => 5,
     }
 }

@@ -7,4 +7,4 @@ ravel ../ravel/src/lib.rt core
 ravel_json ../ravel-json/src/lib.rt core ravel
 raxum_json json/lib.rt core raxum ravel ravel_json
 hello examples/hello/main.rt core os rokio raxum raxum_rokio ravel ravel_json raxum_json
-app integration/main.rt core os rokio raxum hello
+app integration/main.rt core os rokio raxum raxum_rokio hello
