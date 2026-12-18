@@ -57,6 +57,7 @@ impl Response {
             Status::PayloadTooLarge => out.literal(b"413 Content Too Large"),
             Status::UnsupportedMediaType => out.literal(b"415 Unsupported Media Type"),
             Status::ExpectationFailed => out.literal(b"417 Expectation Failed"),
+            Status::UnprocessableEntity => out.literal(b"422 Unprocessable Entity"),
             Status::Internal => out.literal(b"500 Internal Server Error"),
         }
         out.literal(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

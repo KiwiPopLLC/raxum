@@ -15,7 +15,7 @@ Returns `{"message":"Hello, Kiwi!"}` with status 200. Unknown paths return
 
 ## Routing
 
-```rust
+```rattle
 use raxum::Router;
 use raxum::routing::{get, post};
 
@@ -66,6 +66,40 @@ The core is independent of the runtime and JSON codec. The
 write. Dropping a worker releases its connection. A canceled write can leave
 a partial response.
 
+## Typed JSON
+
+The optional [raxum_json](json/lib.rt) crate depends on Ravel and Ravel JSON.
+Its [test manifest](crates-json) needs no transport. The example accepts
+`POST /json` and echoes an object with a numeric `id` and a boolean `active`.
+
+```rattle
+use raxum::{Request, Response};
+use raxum::response::IntoResponse;
+use raxum_json::Json;
+use ravel::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize)]
+struct Item { id: u32, active: bool }
+
+fn echo(request: &Request) -> Response {
+    match Json::<Item>::from_request(request) {
+        Ok(item) => item.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+```
+
+`Json::from_request` accepts `application/json` and structured JSON subtypes
+such as `application/problem+json`. It ignores media parameters and rejects
+duplicate Content-Type headers during framing. `JsonRejection` preserves codec
+errors for inspection. Its response omits input details. Missing or unsupported
+types yield 415, syntax errors 400, and incompatible data 422.
+
+Extraction uses 256 document entries and 4,096 bytes of string storage.
+Exhausting the parser document yields 413. Use `Json::from_bytes` with
+your own document to set those limits when decoding an already framed body.
+Encoding or response overflow yields 500.
+
 ## Limits and tests
 
 Use trusted loopback input only. The HTTP/1.0 and HTTP/1.1 parser handles
@@ -104,6 +138,7 @@ Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
 status means the tests passed. Stage 0 does not verify source contracts
 or borrowing. Use trusted local fixtures only.
 
+Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
 Use [crates-http](crates-http) for the two-worker loopback tests.
 Use [crates-hello](crates-hello) as the manifest for the network example.
 The executable prints its chosen loopback port and serves until stopped.

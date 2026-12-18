@@ -1,0 +1,75 @@
+//! Optional typed JSON bodies. The router remains independent of the codec.
+use raxum::{Request, Response, Status};
+use raxum::response::IntoResponse;
+use ravel::{Deserialize, Serialize};
+use ravel_json::{Document, Error, Kind};
+
+pub struct Json<T>(pub T);
+
+pub enum JsonRejection {
+    MissingJsonContentType,
+    BytesRejection(Status),
+    JsonSyntaxError(Error),
+    JsonDataError(Error),
+    Capacity(Error),
+}
+
+impl JsonRejection {
+    pub fn status(&self) -> Status {
+        match self {
+            JsonRejection::MissingJsonContentType => Status::UnsupportedMediaType,
+            JsonRejection::JsonDataError(_) => Status::UnprocessableEntity,
+            JsonRejection::BytesRejection(Status::TooLarge) => Status::TooLarge,
+            JsonRejection::Capacity(_) => Status::PayloadTooLarge,
+            JsonRejection::BytesRejection(Status::PayloadTooLarge) => Status::PayloadTooLarge,
+            _ => Status::BadRequest,
+        }
+    }
+}
+
+impl IntoResponse for JsonRejection {
+    fn into_response(self) -> Response { Response::error(self.status()) }
+}
+
+impl<T: Deserialize> Json<T> {
+    /// Decode an already framed body with a caller-selected document capacity.
+    pub fn from_bytes<const N: usize, const E: usize, const B: usize>(
+        body: &[u8; N], len: usize, scratch: &mut Document<E, B>,
+    ) -> Result<Json<T>, JsonRejection> {
+        let decoded: Result<T, Error> = ravel_json::from_slice(body, len, scratch);
+        match decoded {
+            Ok(value) => Ok(Json(value)),
+            Err(e) => match &e.kind {
+                Kind::Capacity => Err(JsonRejection::Capacity(e)),
+                Kind::Schema(_) => Err(JsonRejection::JsonDataError(e)),
+                _ => Err(JsonRejection::JsonSyntaxError(e)),
+            }
+        }
+    }
+
+    /// Require application/json or an application subtype with a +json suffix.
+    pub fn from_request(req: &Request) -> Result<Json<T>, JsonRejection> {
+        let mut body = [0u8; 4096];
+        let n = match req.body(&mut body) {
+            Ok(n) => n,
+            Err(s) => return Err(JsonRejection::BytesRejection(s)),
+        };
+        match req.header(b"content-type") {
+            Ok(v) => if !v.is_media_type(b"application", b"json", true) { return Err(JsonRejection::MissingJsonContentType); },
+            Err(Status::TooLarge) => return Err(JsonRejection::BytesRejection(Status::TooLarge)),
+            Err(_) => return Err(JsonRejection::MissingJsonContentType),
+        }
+        let mut doc = Document::<256, 4096>::new();
+        Json::<T>::from_bytes(&body, n, &mut doc)
+    }
+}
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        let mut out = [0u8; 2048];
+        match ravel_json::to_writer(&self.0, &mut out) {
+            Ok(n) => Response::json(&out, n),
+            Err(_) => Response::error(Status::Internal),
+        }
+    }
+}
