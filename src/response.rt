@@ -1,0 +1,161 @@
+//! A builder owns HTTP framing. Invalid metadata never reaches the wire.
+use crate::http::{Request, Status, Method, same, token};
+
+#[derive(Drop)]
+pub struct Response { pub bytes: [u8; 2048], pub len: usize }
+
+pub trait IntoResponse { fn into_response(self) -> Response; }
+
+impl IntoResponse for Response { fn into_response(self) -> Response { self } }
+impl IntoResponse for Status { fn into_response(self) -> Response { Response::error(self) } }
+
+#[derive(Drop)]
+pub struct Builder { out: Response, valid: bool, status: u16 }
+
+impl Response {
+    fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
+
+    fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
+        if count > N || count > 2048 - self.len { return false; }
+        let mut i = 0usize;
+        while i < count {
+            self.bytes[self.len] = data[i];
+            self.len += 1;
+            i += 1;
+        }
+        true
+    }
+
+    fn literal<const N: usize>(&mut self, data: &[u8; N]) { self.append(data, N); }
+
+    fn decimal(&mut self, n: usize) {
+        if n >= 10 { self.decimal(n / 10); }
+        self.literal(&[b'0' + (n % 10) as u8]);
+    }
+
+    pub fn builder() -> Builder { Builder { out: Response::empty(), valid: true, status: 200 } }
+
+    pub fn error(status: Status) -> Response {
+        let mut out = Response::empty();
+        out.literal(b"HTTP/1.1 ");
+        match status {
+            Status::BadRequest => out.literal(b"400 Bad Request"),
+            Status::NotFound => out.literal(b"404 Not Found"),
+            Status::MethodNotAllowed => out.literal(b"405 Method Not Allowed\r\nAllow: GET"),
+            Status::Allow(mask) => {
+                out.literal(b"405 Method Not Allowed\r\nAllow: ");
+                if mask & 1 != 0 { out.literal(b"GET"); }
+                if mask & 2 != 0 { if mask & 1 != 0 { out.literal(b", "); } out.literal(b"HEAD"); }
+                if mask & 4 != 0 { if mask & 3 != 0 { out.literal(b", "); } out.literal(b"POST"); }
+                if mask & 8 != 0 { if mask & 7 != 0 { out.literal(b", "); } out.literal(b"PUT"); }
+                if mask & 16 != 0 { if mask & 15 != 0 { out.literal(b", "); } out.literal(b"PATCH"); }
+                if mask & 32 != 0 { if mask & 31 != 0 { out.literal(b", "); } out.literal(b"DELETE"); }
+                if mask & 64 != 0 { if mask & 63 != 0 { out.literal(b", "); } out.literal(b"OPTIONS"); }
+                if mask & 128 != 0 { if mask & 127 != 0 { out.literal(b", "); } out.literal(b"TRACE"); }
+            }
+            Status::TooLarge => out.literal(b"431 Request Header Fields Too Large"),
+            Status::PayloadTooLarge => out.literal(b"413 Content Too Large"),
+            Status::UnsupportedMediaType => out.literal(b"415 Unsupported Media Type"),
+            Status::ExpectationFailed => out.literal(b"417 Expectation Failed"),
+            Status::Internal => out.literal(b"500 Internal Server Error"),
+        }
+        out.literal(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        out
+    }
+
+    pub fn json<const N: usize>(body: &[u8; N], n: usize) -> Response {
+        Response::builder().header(b"Content-Type", b"application/json").body(body, n)
+    }
+
+    pub fn text<const N: usize>(body: &[u8; N], n: usize) -> Response {
+        Response::builder().header(b"Content-Type", b"text/plain; charset=utf-8").body(body, n)
+    }
+
+    pub fn html<const N: usize>(body: &[u8; N], n: usize) -> Response {
+        Response::builder().header(b"Content-Type", b"text/html; charset=utf-8").body(body, n)
+    }
+
+    /// Retain the representation length on HEAD and suppress its bytes.
+    pub fn for_request(mut self, req: &Request) -> Response {
+        if req.method() == Method::HEAD {
+            let mut i = 3usize;
+            while i < self.len && i < 2048 {
+                if self.bytes[i-3] == 13 && self.bytes[i-2] == 10 && self.bytes[i-1] == 13 && self.bytes[i] == 10 {
+                    self.len = i + 1;
+                    return self;
+                }
+                i += 1;
+            }
+            return Response::error(Status::Internal);
+        }
+        self
+    }
+}
+
+impl Builder {
+    pub fn status(mut self, code: u16) -> Builder {
+        self.status = code;
+        self
+    }
+
+    pub fn header<const N: usize, const M: usize>(mut self, name: &[u8; N], value: &[u8; M]) -> Builder {
+        if N == 0 || same(name, 0, N, b"content-length") || same(name, 0, N, b"transfer-encoding")
+            || same(name, 0, N, b"connection") { self.valid = false; }
+        let mut i = 0usize;
+        while i < N { if !token(name[i]) { self.valid = false; } i += 1; }
+        i = 0;
+        while i < M {
+            if (value[i] < 32 && value[i] != 9) || value[i] == 127 { self.valid = false; }
+            i += 1;
+        }
+        if !self.valid || !self.out.append(name, N) || !self.out.append(b": ", 2)
+            || !self.out.append(value, M) || !self.out.append(b"\r\n", 2) { self.valid = false; }
+        self
+    }
+
+    pub fn body<const N: usize>(self, data: &[u8; N], n: usize) -> Response {
+        if !self.valid || self.status < 200 || self.status > 599 || n > N {
+            return Response::error(Status::Internal);
+        }
+        let mut out = Response::empty();
+        out.literal(b"HTTP/1.1 ");
+        out.decimal(self.status as usize);
+        match self.status {
+            200 => out.literal(b" OK"),
+            201 => out.literal(b" Created"),
+            202 => out.literal(b" Accepted"),
+            204 => out.literal(b" No Content"),
+            303 => out.literal(b" See Other"),
+            307 => out.literal(b" Temporary Redirect"),
+            308 => out.literal(b" Permanent Redirect"),
+            _ => out.literal(b" "),
+        }
+        out.literal(b"\r\nConnection: close\r\n");
+        if self.status == 204 || self.status == 304 {
+            if n != 0 { return Response::error(Status::Internal); }
+        } else {
+            out.literal(b"Content-Length: ");
+            out.decimal(n);
+            out.literal(b"\r\n");
+        }
+        if !out.append(&self.out.bytes, self.out.len) || !out.append(b"\r\n", 2) || !out.append(data, n) {
+            return Response::error(Status::Internal);
+        }
+        out
+    }
+}
+
+pub struct Redirect {}
+impl Redirect {
+    pub fn to<const N: usize>(location: &[u8; N]) -> Response {
+        Response::builder().status(303).header(b"Location", location).body(b"", 0)
+    }
+
+    pub fn temporary<const N: usize>(location: &[u8; N]) -> Response {
+        Response::builder().status(307).header(b"Location", location).body(b"", 0)
+    }
+
+    pub fn permanent<const N: usize>(location: &[u8; N]) -> Response {
+        Response::builder().status(308).header(b"Location", location).body(b"", 0)
+    }
+}
