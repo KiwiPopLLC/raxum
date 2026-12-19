@@ -118,6 +118,15 @@ macro_rules! numeric {
 }
 
 impl<'a> Deserializer for Field<'a> {
+    fn deserialize_char<T, V: ravel::Visitor<T>>(&self, visitor: &mut V) -> Result<T, Error> {
+        // A single path capture is exposed as a scalar even at the map root.
+        if !self.1 { return self.deserialize_str(visitor); }
+        let value = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
+        match char::deserialize(&value) {
+            Ok(c) => visitor.visit_char(c), Err(e) => Err(e),
+        }
+    }
+
     fn kind(&self) -> Kind {
         if !self.1 && self.0.is_string() && self.0.len() == 0 { return Kind::Null; }
         self.0.kind()

@@ -321,7 +321,10 @@ query, 422 for a form body and 415 for unsupported media. Form responses
 encode spaces as plus, percent-escape other reserved bytes, omit null
 values and return 500 on encoding failure.
 
-Use flat records with text, bool, numeric and optional fields. Decoding
+Use flat records with text, `char`, bool, numeric and optional fields.
+A character field accepts one Unicode scalar after URL decoding.
+For example, `?c=%F0%9F%98%80` produces a single emoji and `?c=ab`
+fails with 400. Decoding
 accepts up to 32 pairs, 128 decoded bytes per component and 4096 raw bytes.
 Repeated scalar fields are errors. Repeated sequence fields, nested objects,
 lossy UTF-8 conversion and field-path error messages are not implemented.
@@ -354,7 +357,9 @@ is normalized to the canonical field name in a form response.
 ### Typed path captures
 
 After `router.recognize(&request)`, use the optional adapter to
-deserialize named records, ordered tuples or one scalar.
+deserialize named records, ordered tuples or one scalar. A single
+`Path<char>` capture accepts `%E2%82%AC` (the euro sign) and rejects
+`e%CC%81` (two scalars) with 400.
 
 ```rust
 let Path((page, name)) = match Path::<(u8, ravel::Text)>::from_matched(&matched) {

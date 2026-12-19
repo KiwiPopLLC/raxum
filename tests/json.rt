@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let n = characters(); if n != 0 { return n; }
     let rc = json_event(); if rc != 0 { return rc; }
     let code = paging(); if code != 0 { return code; }
     let code = commands(); if code != 0 { return code; }
@@ -393,4 +394,22 @@ ravel::record! {
         #[ravel(rename_all = "kebab-case")]
         EditUser { user_id: u8, #[ravel(rename = "active")] is_active: bool },
     }
+}
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Letter { c: char }
+
+fn letter<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
+    typed_form::<Letter, N, M>(wire, expected, status, query)
+}
+
+fn characters() -> u8 {
+    if !letter(b"GET /?c=%F0%9F%98%80 HTTP/1.1\r\n\r\n", b"c=%F0%9F%98%80", 200, true) { return 1; }
+    if !letter(b"GET /?c=ab HTTP/1.1\r\n\r\n", b"", 400, true) { return 2; }
+    if !letter(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nc=+", b"c=+", 200, false) { return 3; }
+    if !letter(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 2\r\n\r\nc=", b"", 422, false) { return 4; }
+    let v: Result<char, Status> = capture(b"/{c}", b"GET /%E2%82%AC HTTP/1.1\r\n\r\n");
+    match v { Ok('\u{20ac}') => {}, _ => return 5 }
+    let v: Result<char, Status> = capture(b"/{c}", b"GET /e%CC%81 HTTP/1.1\r\n\r\n");
+    match v { Err(Status::BadRequest) => 0, _ => 6 }
 }
