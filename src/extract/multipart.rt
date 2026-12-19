@@ -1,0 +1,165 @@
+//! Synchronous views over the decoded request body. No upload data is copied.
+use crate::extract::{Request, Raw, FromRequest, OptionalFromRequest};
+use crate::http::{Status, same, token};
+use core::Option;
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct Headers<'a> { req: &'a Request, start: usize, end: usize }
+
+impl<'a> Headers<'a> {
+    pub fn get<const N: usize>(&self, key: &[u8; N]) -> Option<Raw<'a>> {
+        let mut i = self.start;
+        while i < self.end {
+            let h = match self.req.header_at(i, self.end) { Ok(v) => v, Err(_) => return None };
+            if same(&self.req.bytes, i, h.colon, key) {
+                return Some(Raw { req: self.req, start: h.start, end: h.end });
+            }
+            i = h.next;
+        }
+        None
+    }
+}
+
+fn space(b: u8) -> bool { b == 32 || b == 9 }
+
+/// Quoted parameter values may contain semicolons and spaces.
+fn parameter<'a, const N: usize>(v: &Raw<'a>, key: &[u8; N]) -> Option<Raw<'a>> {
+    let b = &v.req.bytes;
+    let mut i = v.start;
+    while i < v.end && b[i] != 59 { i += 1; }
+    let mut found = None;
+    while i < v.end {
+        i += 1;
+        while i < v.end && space(b[i]) { i += 1; }
+        let name = i;
+        while i < v.end && token(b[i]) { i += 1; }
+        if name == i || i == v.end || b[i] != 61 { return None; }
+        let wanted = same(b, name, i, key);
+        i += 1;
+        let quoted = i < v.end && b[i] == 34;
+        if quoted { i += 1; }
+        let start = i;
+        if quoted {
+            while i < v.end && b[i] != 34 { i += 1; }
+            if i == v.end { return None; }
+        } else {
+            while i < v.end && token(b[i]) { i += 1; }
+            if start == i { return None; }
+        }
+        if wanted {
+            if let Some(_) = &found { return None; }
+            found = Some(Raw { req: v.req, start, end: i });
+        }
+        if quoted { i += 1; }
+        while i < v.end && space(b[i]) { i += 1; }
+        if i < v.end && b[i] != 59 { return None; }
+    }
+    found
+}
+
+#[derive(Drop)]
+pub struct Multipart<'a> {
+    boundary: Raw<'a>, pos: usize, first: bool, done: bool,
+}
+
+impl<'a> OptionalFromRequest<'a> for Multipart<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Option<Self>, Status> {
+        if !req.complete { return Err(Status::BadRequest); }
+        let headers = Headers { req, start: req.headers, end: req.head - 2 };
+        let v = match headers.get(b"Content-Type") { Some(v) => v, None => return Ok(None) };
+        let mut i = v.start;
+        while i < v.end && token(req.bytes[i]) { i += 1; }
+        if i == v.start || i == v.end || req.bytes[i] != 47 { return Err(Status::BadRequest); }
+        i += 1;
+        let sub = i;
+        while i < v.end && token(req.bytes[i]) { i += 1; }
+        if i == sub { return Err(Status::BadRequest); }
+        let form = same(&req.bytes, v.start, i, b"multipart/form-data");
+        while i < v.end && space(req.bytes[i]) { i += 1; }
+        if i < v.end && req.bytes[i] != 59 { return Err(Status::BadRequest); }
+        if !form { return Ok(None); }
+        let boundary = match parameter(&v, b"boundary") { Some(b) => b, None => return Err(Status::BadRequest) };
+        if boundary.len() == 0 || boundary.len() > 70 { return Err(Status::BadRequest); }
+        Ok(Some(Multipart { boundary, pos: req.head, first: true, done: false }))
+    }
+}
+
+impl<'a> FromRequest<'a> for Multipart<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        match <Self as OptionalFromRequest<'a>>::from_request(req) {
+            Ok(Some(m)) => Ok(m), _ => Err(Status::BadRequest),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Field<'a> { headers: Headers<'a>, data: Raw<'a>, complete: bool }
+
+impl<'a> Field<'a> {
+    pub fn headers(&self) -> &Headers<'a> { &self.headers }
+    pub fn content_type(&self) -> Option<Raw<'a>> { self.headers.get(b"Content-Type") }
+    pub fn name(&self) -> Option<Raw<'a>> {
+        match self.headers.get(b"Content-Disposition") {
+            Some(v) => parameter(&v, b"name"), None => None,
+        }
+    }
+    pub fn file_name(&self) -> Option<Raw<'a>> {
+        match self.headers.get(b"Content-Disposition") {
+            Some(v) => parameter(&v, b"filename"), None => None,
+        }
+    }
+    pub fn bytes(self) -> Result<Raw<'a>, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        Ok(self.data)
+    }
+    pub fn chunk(&mut self) -> Result<Option<Raw<'a>>, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        if self.data.len() == 0 { return Ok(None); }
+        let start = self.data.start;
+        self.data.start = self.data.end;
+        Ok(Some(Raw { req: self.data.req, start, end: self.data.end }))
+    }
+}
+
+impl<'a> Multipart<'a> {
+    fn marker(&self, at: usize, end: usize) -> bool {
+        let req = self.boundary.req;
+        let after = at + 2 + self.boundary.len();
+        if after + 2 > end || !req.matches(at, b"--") { return false; }
+        let mut j = 0usize;
+        while j < self.boundary.len() {
+            if req.bytes[at + 2 + j] != req.bytes[self.boundary.start + j] { return false; }
+            j += 1;
+        }
+        req.matches(after, b"--") || req.matches(after, b"\r\n")
+    }
+
+    pub fn next_field(&mut self) -> Result<Option<Field<'a>>, Status> {
+        if self.done { return Ok(None); }
+        let req = self.boundary.req;
+        let end = req.head + req.body_len;
+        let mut i = self.pos;
+        if self.first {
+            while i < end && !self.marker(i, end) { i += 1; }
+        }
+        if i >= end { return Err(Status::BadRequest); }
+        i += 2 + self.boundary.len();
+        if req.matches(i, b"--") { self.done = true; return Ok(None); }
+        i += 2;
+        let start = i;
+        while i + 2 <= end && !req.matches(i, b"\r\n") {
+            match req.header_at(i, end) { Ok(h) => i = h.next, Err(e) => return Err(e) }
+        }
+        if i + 2 > end { return Err(Status::BadRequest); }
+        let headers = Headers { req, start, end: i };
+        i += 2;
+        let data = i;
+        while i < end && !(req.matches(i, b"\r\n") && self.marker(i + 2, end)) { i += 1; }
+        self.first = false;
+        self.pos = if i == end { end } else { i + 2 };
+        Ok(Some(Field { headers, data: Raw { req, start: data, end: i }, complete: i < end }))
+    }
+}

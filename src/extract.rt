@@ -258,3 +258,6 @@ impl<'a> FromRequest<'a> for RawForm<'a> {
         match req.raw_form() { Ok(value) => Ok(RawForm(value)), Err(e) => Err(e) }
     }
 }
+
+pub mod multipart;
+pub use multipart::Multipart;

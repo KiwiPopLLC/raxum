@@ -1,0 +1,48 @@
+use raxum::{Request, Status};
+use raxum::extract::Multipart;
+use core::Option::{Some, None};
+
+fn check(req: &Request, truncated: bool) -> u8 {
+    let mut m = match req.extract::<Multipart<'_>>() { Ok(m) => m, _ => return 1 };
+    let a = match m.next_field() { Ok(Some(f)) => f, _ => return 2 };
+    match a.name() { Some(v) => if !v.is(b"a") { return 3; }, _ => return 4 }
+    if let Some(_) = a.file_name() { return 5; }
+    match a.bytes() { Ok(v) => if v.len() != 0 { return 6; }, _ => return 7 }
+    let mut b = match m.next_field() { Ok(Some(f)) => f, _ => return 8 };
+    match b.name() { Some(v) => if !v.is(b"a") { return 9; }, _ => return 10 }
+    match b.file_name() { Some(v) => if !v.is(b"one; two") { return 11; }, _ => return 12 }
+    match b.content_type() { Some(v) => if !v.is(b"application/octet-stream") { return 13; }, _ => return 14 }
+    match b.headers().get(b"x-test") { Some(v) => if !v.is(b"yes") { return 15; }, _ => return 16 }
+    if truncated {
+        return match b.bytes() { Err(Status::BadRequest) => 0, _ => 17 };
+    }
+    match b.chunk() { Ok(Some(v)) => if !v.is(b"\0\xff--Ab") { return 18; }, _ => return 19 }
+    match b.chunk() { Ok(None) => {}, _ => return 20 }
+    match m.next_field() { Ok(None) => {}, _ => return 21 }
+    match m.next_field() { Ok(None) => 0, _ => 22 }
+}
+
+pub fn run() -> u8 {
+    let plain = crate::request(b"POST / HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n");
+    match plain.extract::<core::Option<Multipart<'_>>>() { Ok(None) => {}, _ => return 23 }
+    match plain.extract::<Multipart<'_>>() { Err(Status::BadRequest) => {}, _ => return 24 }
+    let missing = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data\r\n\r\n");
+    match missing.extract::<core::Option<Multipart<'_>>>() { Err(Status::BadRequest) => {}, _ => return 25 }
+    let empty = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=Ab\r\nContent-Length: 6\r\n\r\n--Ab--");
+    match empty.extract::<core::Option<Multipart<'_>>>() {
+        Ok(Some(v)) => {
+            let mut m = v;
+            match m.next_field() { Ok(None) => {}, _ => return 26 }
+        }, _ => return 27,
+    }
+    let bad = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=Ab\r\nContent-Length: 23\r\n\r\n--Ab\r\nbad\r\n\r\nhi\r\n--Ab--");
+    let mut m = match bad.extract::<Multipart<'_>>() { Ok(m) => m, _ => return 28 };
+    match m.next_field() { Err(Status::BadRequest) => {}, _ => return 29 }
+    let req = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"Ab\"\r\nContent-Length: 203\r\n\r\nprefix\r\n--Ab\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n--Ab\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one; two\"\r\nContent-Type: application/octet-stream\r\nX-Test: yes\r\n\r\n\x00\xff--Ab\r\n--Ab--\r\nend");
+    let rc = check(&req, false); if rc != 0 { return rc; }
+    let req = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"Ab\"\r\nTransfer-Encoding: chunked\r\n\r\na\r\nprefix\r\n--\r\nc1\r\nAb\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n--Ab\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one; two\"\r\nContent-Type: application/octet-stream\r\nX-Test: yes\r\n\r\n\x00\xff--Ab\r\n--Ab--\r\nend\r\n0\r\n\r\n");
+    let rc = check(&req, false); if rc != 0 { return rc; }
+    let req = crate::request(b"POST / HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=\"Ab\"\r\nContent-Length: 191\r\n\r\nprefix\r\n--Ab\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n--Ab\r\nContent-Disposition: form-data; name=\"a\"; filename=\"one; two\"\r\nContent-Type: application/octet-stream\r\nX-Test: yes\r\n\r\n\x00\xff--Ab\r");
+    let rc = check(&req, true); if rc != 0 { return rc; }
+    0
+}

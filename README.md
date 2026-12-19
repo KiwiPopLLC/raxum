@@ -416,3 +416,21 @@ disposable trusted loopback cluster on stdin. Empty input skips live
 I/O. Two clients exchange three notifications. The test checks typed
 JSON decoding, rejection of malformed payloads, subsequent recovery,
 one-slot channel backpressure, the HTTP body and database reuse.
+
+### Multipart uploads
+
+Use `req.extract::<raxum::extract::Multipart<'_>>()` on a complete request.
+The optional extractor returns `None` for absent or non-multipart content
+types. A missing form-data boundary rejects with 400. Call `next_field()`
+until it returns `Ok(None)`. Field names, file names, content types,
+`headers().get(b"X-Test")` and `bytes()` borrow the request. Treat filenames
+as untrusted metadata. Repeated names stay in wire order.
+
+[Upload tests](tests/multipart.rt) cover the same cases exercised against
+[Axum Multipart](https://github.com/tokio-rs/axum/blob/b04b298/axum/src/extract/multipart.rs)
+including a truncated final field that fails on read. Both fixed-length and
+chunked input use the existing 4096-byte decoded body limit. The synchronous
+parser accepts boundaries of 1–70 bytes and CRLF framing. It returns at most
+one nonempty chunk per field. Network streaming, charset conversion,
+escaped quotes in disposition parameters and Axum's detailed rejection
+bodies are outside this implementation.

@@ -1,3 +1,4 @@
+mod multipart;
 mod sse;
 use raxum::extract::{RawQuery, RawForm, OriginalUri};
 use raxum::response::{IntoResponse, Html};
@@ -22,6 +23,7 @@ fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
 }
 
 fn main() -> u8 {
+    let upload = multipart::run(); if upload != 0 { return upload; }
     let events = sse::run(); if events != 0 { return events; }
     let rc = appended(); if rc != 0 { return rc; }
     let tuple_rc = tuples();

@@ -40,7 +40,7 @@ pub struct Request {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) uri_end: usize,
-    headers: usize,
+    pub(crate) headers: usize,
     pub(crate) head: usize,
     pub(crate) body_len: usize,
     method: u8,
@@ -70,7 +70,7 @@ pub(crate) fn same<const N: usize, const M: usize>(data: &[u8; N], start: usize,
 }
 
 #[derive(Drop)]
-struct Header { colon: usize, start: usize, end: usize, next: usize }
+pub(crate) struct Header { pub(crate) colon: usize, pub(crate) start: usize, pub(crate) end: usize, pub(crate) next: usize }
 
 impl Request {
     pub fn new() -> Request {
@@ -151,7 +151,7 @@ impl Request {
         true
     }
 
-    fn header_at(&self, from: usize, limit: usize) -> Result<Header, Status> {
+    pub(crate) fn header_at(&self, from: usize, limit: usize) -> Result<Header, Status> {
         let mut i = from;
         while i < limit && token(self.bytes[i]) { i += 1; }
         if i == from || i >= limit || self.bytes[i] != 58 { return Err(Status::BadRequest); }
