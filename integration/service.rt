@@ -1,4 +1,5 @@
 //! State, layer order, multiple slow clients and draining on shutdown.
+mod body;
 use core::Option::{None, Some};
 use raxum::{Request, Response, Router, Status};
 use raxum::routing::get;
@@ -126,6 +127,7 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let bodies = body::run().await; if bodies != 0 { return bodies; }
     let limited = limits().await;
     if limited != 0 { return limited; }
     let unix = unix_service().await;

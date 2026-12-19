@@ -1,0 +1,80 @@
+//! Streaming and buffered requests share the framing state machine.
+use super::{Request, Status, Param};
+
+#[derive(Drop)]
+pub struct Bytes {
+    pub bytes: [u8; 1024],
+    pub len: usize,
+}
+
+#[derive(Drop)]
+pub struct BodyDecoder {
+    req: Request,
+    remaining: usize,
+}
+
+impl BodyDecoder {
+    pub fn new(limit: usize) -> Self {
+        BodyDecoder { req: Request::new(), remaining: limit }
+    }
+
+    /// Stop at the end of the head, one data window, or the final trailer.
+    /// Drain pending bytes before feeding more. The result is the first
+    /// unconsumed offset, including when another request follows.
+    pub fn push_from<const N: usize>(&mut self, input: &[u8; N], start: usize, end: usize)
+        -> Result<usize, Status> {
+        self.req.feed(input, start, end, self.remaining, true)
+    }
+
+    pub fn head_ready(&self) -> bool { self.req.head != 0 && !self.req.failed }
+    pub fn keep_alive(&self) -> bool { self.is_end_stream() && self.req.persistent }
+    pub fn take_continue(&mut self) -> bool { self.req.take_continue() }
+
+    /// A bodyless request for routing and parts extractors.
+    pub fn parts(&self) -> Result<Request, Status> {
+        if !self.head_ready() { return Err(Status::BadRequest); }
+        let mut req = Request::new();
+        req.start = self.req.start;
+        req.end = self.req.end;
+        req.uri_end = self.req.uri_end;
+        req.method = self.req.method;
+        req.headers = self.req.headers;
+        req.head = self.req.head;
+        req.persistent = self.req.persistent;
+        while req.used < req.head {
+            req.bytes[req.used] = self.req.bytes[req.used];
+            req.used += 1;
+        }
+        req.complete = true;
+        Ok(req)
+    }
+
+    fn available(&self) -> usize {
+        if !self.head_ready() { return 0; }
+        if self.req.chunked { self.req.body_len } else { self.req.used - self.req.head }
+    }
+
+    pub fn is_end_stream(&self) -> bool { self.req.is_complete() && self.available() == 0 }
+
+    pub fn data(&mut self) -> core::Option<Bytes> {
+        let len = self.available();
+        if len == 0 { return core::Option::None; }
+        let mut out = Bytes { bytes: [0u8; 1024], len };
+        let mut i = 0usize;
+        while i < len {
+            out.bytes[i] = self.req.bytes[self.req.head + i];
+            i += 1;
+        }
+        // body_len tracks buffered bytes for chunks and outstanding
+        // declared length for fixed framing. Both shrink by this window.
+        self.req.body_len -= len;
+        self.req.used = self.req.head;
+        self.remaining -= len;
+        core::Option::Some(out)
+    }
+
+    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        if !self.is_end_stream() { return Err(Status::BadRequest); }
+        self.req.trailer(name)
+    }
+}

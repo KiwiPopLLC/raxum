@@ -1,0 +1,72 @@
+//! Stream one upload per loopback connection. Return the byte count and sum.
+use core::Option::{Some, None};
+use raxum::{Response, Status};
+use raxum::http::Method;
+use raxum_rokio::body::{Connection, Error};
+use rokio::net::{TcpStream, TcpListener};
+use rokio::time::timeout;
+
+fn rejected(e: Error) -> Response {
+    match e {
+        Error::Http(status) => Response::error(status),
+        _ => Response::error(Status::BadRequest),
+    }
+}
+
+fn decimal(out: &mut [u8; 32], at: usize, n: usize) -> usize {
+    let i = if n > 9 { decimal(out, at, n / 10) } else { at };
+    out[i] = 48 + (n % 10) as u8;
+    i + 1
+}
+
+async fn summarize(conn: &mut Connection<TcpStream>) -> Response {
+    let (parts, body) = match conn.receive(2097152).await { Ok(v) => v, Err(e) => return rejected(e) };
+    if parts.method() != Method::POST { return Response::error(Status::Allow(4)); }
+    match parts.original_uri() {
+        Ok(uri) => if !uri.is(b"/body") { return Response::error(Status::NotFound); },
+        Err(e) => return Response::error(e),
+    }
+    let mut stream = body.into_data_stream();
+    let mut count = 0usize;
+    let mut sum = 0usize;
+    loop {
+        let data = match stream.next().await {
+            Ok(Some(b)) => b, Ok(None) => break, Err(e) => return rejected(e),
+        };
+        let mut i = 0usize;
+        while i < data.len { sum += data.bytes[i] as usize; i += 1; }
+        count += data.len;
+    }
+    let mut out = [0u8; 32];
+    let at = decimal(&mut out, 0, count);
+    out[at] = 32;
+    let len = decimal(&mut out, at + 1, sum);
+    Response::text(&out, len)
+}
+
+async fn connection(io: TcpStream) {
+    let mut conn = Connection::new(io);
+    let response = summarize(&mut conn).await;
+    raxum_rokio::reply(conn.get_mut(), &response).await;
+}
+
+async fn serve(listener: TcpListener) -> u8 {
+    loop {
+        let stream = match listener.accept().await { Ok(s) => s, Err(_) => return 4 };
+        timeout(10000, connection(stream)).await;
+    }
+}
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 1 };
+    match listener.local_addr() {
+        Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    match rokio::block_on(serve(listener)) { Ok(n) => n, _ => 5 }
+}

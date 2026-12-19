@@ -178,7 +178,7 @@ The Rokio server uses HTTP/1.0 status lines for complete HTTP/1.0 requests.
 For HTTP/1.1 with `Expect: 100-continue` and a nonzero Content-Length or
 chunked transfer coding it sends one interim reply per validated head,
 including when the body arrives in the same read. Unknown expectations
-are ignored. The adapter reads the entire body before routing, so it
+are ignored. The buffered adapter reads the entire body before routing, so it
 may send an interim reply even when a handler will ignore the body.
 Standalone parsers can call `Request::take_continue()` after each successful
 push to consume the signal.
@@ -193,7 +193,7 @@ Transfer-Encoding, Host, Connection and Trailer are rejected as trailers.
 Additional transfer codings are unsupported. The head, decoded body
 and trailer lines each have a 4,096-byte limit and share 8,192 bytes
 of storage. Responses
-fit 2,048 bytes including headers. Streaming bodies, TLS, HTTP/2,
+fit 2,048 bytes including headers. Streaming router handlers, TLS, HTTP/2,
 WebSockets, async middleware and automatic handler argument extraction remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
@@ -434,3 +434,36 @@ parser accepts boundaries of 1–70 bytes and CRLF framing. It returns at most
 one nonempty chunk per field. Network streaming, charset conversion,
 escaped quotes in disposition parameters and Axum's detailed rejection
 bodies are outside this implementation.
+
+### Streaming request bodies
+
+For uploads larger than the buffered router's 4,096-byte limit, use
+[the Rokio body adapter](transport/body.rt). Build the
+[upload example](examples/upload/main.rt) with `manifest=crates-upload`.
+It prints a loopback port and accepts one request per connection.
+Run `curl --data-binary abc http://127.0.0.1:$port/body` with that port
+to get `3 294` (byte count and sum). Uploads over 2 MiB return 413.
+
+* Wrap an async byte stream in `body::Connection::new(io)`.
+  `receive(limit).await` checks the head, handles 100 Continue and returns
+  a bodyless request for routing and a live body borrowing the connection.
+  The limit counts decoded bytes. The head, trailer and extension limits
+  above still apply.
+* As in [Axum](https://github.com/tokio-rs/axum/blob/b04b298/axum/src/body/mod.rs),
+  call `body.into_data_stream()` and await `next()` until `Ok(None)`.
+  Use the first `len` bytes of each window of up to 1,024 bytes. Window
+  boundaries can differ from HTTP chunk boundaries. Read trailers with
+  `stream.trailer(b"X-Check")` after completion. To collect instead, call
+  `body::to_bytes(body, limit, &mut out).await`. Both the additional limit
+  and output capacity must accommodate the payload. Ignore output on error.
+* Canceling a pending `next()` preserves framing for a retry. Canceling
+  `receive`, abandoning an unfinished body or a framing failure prevents
+  reuse. Errors distinguish HTTP statuses, signed I/O errors, premature
+  EOF and a closed connection. Write replies via `get_mut()` after releasing
+  the body. Keep reads inside the adapter so pipelined bytes are retained.
+
+The standalone [BodyDecoder](src/http/stream.rt) exposes the same framing
+without I/O. Drain `data()` before resuming `push_from` at its returned
+offset. [Split-input tests](tests/stream.rt) cover fixed and chunked data.
+[Transport checks](integration/body.rt) exercise cancellation, pipelining
+and limits. Router handlers, JSON and multipart extraction still buffer input.
