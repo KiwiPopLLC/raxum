@@ -13,7 +13,7 @@ impl<'a> Headers<'a> {
         while i < self.end {
             let h = match self.req.header_at(i, self.end) { Ok(v) => v, Err(_) => return None };
             if same(&self.req.bytes, i, h.colon, key) {
-                return Some(Raw { req: self.req, start: h.start, end: h.end });
+                return Some(Raw { slash: false, req: self.req, start: h.start, end: h.end });
             }
             i = h.next;
         }
@@ -49,7 +49,7 @@ fn parameter<'a, const N: usize>(v: &Raw<'a>, key: &[u8; N]) -> Option<Raw<'a>> 
         }
         if wanted {
             if let Some(_) = &found { return None; }
-            found = Some(Raw { req: v.req, start, end: i });
+            found = Some(Raw { slash: false, req: v.req, start, end: i });
         }
         if quoted { i += 1; }
         while i < v.end && space(b[i]) { i += 1; }
@@ -120,7 +120,7 @@ impl<'a> Field<'a> {
         if self.data.len() == 0 { return Ok(None); }
         let start = self.data.start;
         self.data.start = self.data.end;
-        Ok(Some(Raw { req: self.data.req, start, end: self.data.end }))
+        Ok(Some(Raw { slash: false, req: self.data.req, start, end: self.data.end }))
     }
 }
 
@@ -160,6 +160,6 @@ impl<'a> Multipart<'a> {
         while i < end && !(req.matches(i, b"\r\n") && self.marker(i + 2, end)) { i += 1; }
         self.first = false;
         self.pos = if i == end { end } else { i + 2 };
-        Ok(Some(Field { headers, data: Raw { req, start: data, end: i }, complete: i < end }))
+        Ok(Some(Field { headers, data: Raw { slash: false, req, start: data, end: i }, complete: i < end }))
     }
 }

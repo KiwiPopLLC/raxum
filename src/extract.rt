@@ -148,18 +148,39 @@ impl Request {
 
 /// A borrowed, undecoded range of a complete request.
 #[derive(Drop)]
-pub struct Raw<'a> { req: &'a Request, start: usize, end: usize }
+pub struct Raw<'a> { slash: bool, req: &'a Request, start: usize, end: usize }
 
 impl<'a> Raw<'a> {
-    pub fn len(&self) -> usize { self.end - self.start }
+    pub(crate) fn uri(req: &'a Request, start: usize) -> Self {
+        // A mount without a trailing slash still has a root URI. Keep
+        // the optional query in the original bytes and prepend only '/'.
+        Raw { slash: start == req.end, req, start, end: req.uri_end }
+    }
+
+    pub fn len(&self) -> usize { self.end - self.start + if self.slash { 1 } else { 0 } }
+
+    fn byte(&self, index: usize) -> u8 {
+        if self.slash {
+            if index == 0 { return b'/'; }
+            return self.req.bytes[self.start + index - 1];
+        }
+        self.req.bytes[self.start + index]
+    }
+
     pub fn is<const N: usize>(&self, bytes: &[u8; N]) -> bool {
-        self.len() == N && self.req.matches(self.start, bytes)
+        if self.len() != N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.byte(i) != bytes[i] { return false; }
+            i += 1;
+        }
+        true
     }
     pub fn copy_to<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
         if self.len() > N { return Err(Status::TooLarge); }
         let mut i = 0usize;
         while i < self.len() {
-            out[i] = self.req.bytes[self.start + i];
+            out[i] = self.byte(i);
             i += 1;
         }
         Ok(i)
@@ -169,20 +190,20 @@ impl<'a> Raw<'a> {
 impl Request {
     pub fn original_uri(&self) -> Result<Raw<'_>, Status> {
         if !self.complete { return Err(Status::BadRequest); }
-        Ok(Raw { req: self, start: self.start, end: self.uri_end })
+        Ok(Raw { slash: false, req: self, start: self.start, end: self.uri_end })
     }
 
     pub fn raw_query(&self) -> Result<core::Option<Raw<'_>>, Status> {
         if !self.complete { return Err(Status::BadRequest); }
         if self.end == self.uri_end { return Ok(core::Option::None); }
-        Ok(core::Option::Some(Raw { req: self, start: self.end + 1, end: self.uri_end }))
+        Ok(core::Option::Some(Raw { slash: false, req: self, start: self.end + 1, end: self.uri_end }))
     }
 
     pub fn raw_form(&self) -> Result<Raw<'_>, Status> {
         if !self.complete { return Err(Status::BadRequest); }
         if self.method() == Method::GET || self.method() == Method::HEAD {
             let start = if self.end == self.uri_end { self.end } else { self.end + 1 };
-            return Ok(Raw { req: self, start, end: self.uri_end });
+            return Ok(Raw { slash: false, req: self, start, end: self.uri_end });
         }
         let media = match self.header(b"Content-Type") {
             Ok(p) => p, Err(_) => return Err(Status::UnsupportedMediaType),
@@ -190,7 +211,7 @@ impl Request {
         if !media.is_media_type(b"application", b"x-www-form-urlencoded", false) {
             return Err(Status::UnsupportedMediaType);
         }
-        Ok(Raw { req: self, start: self.head, end: self.head + self.body_len })
+        Ok(Raw { slash: false, req: self, start: self.head, end: self.head + self.body_len })
     }
 }
 

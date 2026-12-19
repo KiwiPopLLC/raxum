@@ -102,6 +102,11 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
             let check = self.layers[i].before;
             if let Err(response) = check(&request) { return self.finish(response, i + 1, method, matched); }
         }
+        // A directly mounted service owns its selected path. Handler IDs
+        // and custom routing errors still go to the application's handler.
+        if let core::Option::Some(response) = self.router.direct_response(&request) {
+            return self.finish(response, 0, method, matched);
+        }
         let handler = self.call;
         let response = handler(self.router, request, self.state).await;
         self.finish(response, 0, method, matched)
@@ -109,3 +114,43 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
 }
 
 impl<S: Drop, F> Drop for Service<S, F> { fn drop(&mut self) {} }
+
+/// Default response when there is no application handler for a router.
+#[derive(Drop)]
+pub struct Unhandled { status: Status }
+
+impl Future for Unhandled {
+    type Output = Response;
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Response> {
+        Poll::Ready(Response::error(core::mem::replace(&mut self.status, Status::Internal)))
+    }
+    fn finish(pin self) {}
+}
+
+fn unhandled(router: Router, request: Request, _state: ()) -> Unhandled {
+    let status = match router.recognize(&request) {
+        Err(e) => e,
+        Ok(_) => Status::Internal,
+    };
+    Unhandled { status }
+}
+
+impl Router {
+    /// Serve a table of directly mounted services. Use with_state().handler()
+    /// instead for a table that also dispatches application handler IDs.
+    pub fn into_service(self) -> Service<(), Unhandled> {
+        self.with_state(()).handler(unhandled)
+    }
+
+    pub async fn oneshot(self, request: Request) -> Response {
+        // Tower oneshot returns the service response before wire-level
+        // HEAD suppression. The transport-facing Service handles framing.
+        match self.recognize(&request) {
+            Ok(route) => match route.call_service() {
+                core::Option::Some(response) => response,
+                core::Option::None => Response::error(Status::Internal),
+            },
+            Err(e) => Response::error(e),
+        }
+    }
+}

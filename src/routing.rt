@@ -94,10 +94,31 @@ pub fn options(id: u16) -> MethodRouter { MethodRouter::new().options(id) }
 pub fn trace(id: u16) -> MethodRouter { MethodRouter::new().trace(id) }
 pub fn any(id: u16) -> MethodRouter { MethodRouter::new().any(id) }
 
-#[derive(Copy)]
-struct Route { scoped: bool, descendants_only: bool, match_slash: bool, pattern: [u8; 128], len: usize, methods: MethodRouter }
+pub type ServiceFn = fn(&MatchedPath<'_>) -> crate::Response;
 
-fn empty() -> Route { Route { scoped: false, descendants_only: false, match_slash: false, pattern: [0u8; 128], len: 0, methods: MethodRouter::new() } }
+#[derive(Copy)]
+enum Endpoint { Handler, Service(ServiceFn) }
+
+#[derive(Copy)]
+struct Route {
+    endpoint: Endpoint,
+    nested: usize,
+    hidden_tail: bool,
+    scoped: bool,
+    descendants_only: bool,
+    match_slash: bool,
+    pattern: [u8; 128],
+    len: usize,
+    methods: MethodRouter,
+}
+
+fn empty() -> Route {
+    Route {
+        endpoint: Endpoint::Handler, nested: 0, hidden_tail: false,
+        scoped: false, descendants_only: false, match_slash: false,
+        pattern: [0u8; 128], len: 0, methods: MethodRouter::new(),
+    }
+}
 
 fn segment<const N: usize>(data: &[u8; N], start: usize, end: usize) -> usize {
     let mut i = start;
@@ -138,7 +159,7 @@ impl Route {
                     i += 1;
                 }
                 let mut prev = 1usize;
-                while prev < pos {
+                while prev < pos && !(tail && self.hidden_tail) {
                     let next = segment(&self.pattern, prev, self.len);
                     if self.pattern[prev] == 123 && equal(&self.pattern, prev+1, next-1, &self.pattern, name, end-1) {
                         return false;
@@ -210,9 +231,38 @@ impl Route {
 pub struct MatchedPath<'a> { pub handler: u16, route: &'a Route, request: &'a Request }
 
 impl<'a> MatchedPath<'a> {
+    pub fn request(&self) -> &'a Request { self.request }
+
+    /// URI presented to the inner endpoint, preserving escapes and query.
+    pub fn uri(&self) -> crate::extract::Raw<'a> {
+        let mut pos = self.request.start;
+        let mut i = 0usize;
+        while i < self.route.nested {
+            i = segment(&self.route.pattern, i + 1, self.route.nested);
+            pos = segment(&self.request.bytes, pos + 1, self.request.end);
+        }
+        crate::extract::Raw::uri(self.request, pos)
+    }
+
+    pub fn nested_path(&self) -> Result<Param, Status> {
+        if self.route.nested == 0 { return Err(Status::NotFound); }
+        Param::raw(&self.route.pattern, 0, self.route.nested)
+    }
+
+    pub fn is_service(&self) -> bool {
+        match self.route.endpoint { Endpoint::Service(_) => true, _ => false }
+    }
+
+    pub fn call_service(&self) -> core::Option<crate::Response> {
+        match self.route.endpoint {
+            Endpoint::Handler => core::Option::None,
+            Endpoint::Service(call) => core::Option::Some(call(self)),
+        }
+    }
+
     /// Return the route template before substituting captured values.
     pub fn as_str(&self) -> Result<Param, Status> {
-        if self.route.scoped || self.route.len == 0 { return Err(Status::NotFound); }
+        if self.route.scoped || self.route.hidden_tail || self.route.len == 0 { return Err(Status::NotFound); }
         Param::raw(&self.route.pattern, 0, self.route.len)
     }
 
@@ -226,6 +276,7 @@ impl<'a> MatchedPath<'a> {
             let b = segment(&req.bytes, j, req.end);
             if i < a && route.pattern[i] == 123 {
                 let tail = route.pattern[i+1] == 42;
+                if tail && route.hidden_tail { break; }
                 let start = if tail { i+2 } else { i+1 };
                 if equal(&route.pattern, start, a-1, name, 0, N) {
                     return Param::decode(req, j, if tail { req.end } else { b }, false);
@@ -244,6 +295,7 @@ pub enum RouteError { InvalidPattern, Conflict, Capacity }
 #[derive(Copy, Drop)]
 pub struct Router {
     routes: [Route; 16],
+    direct: bool,
     len: usize,
     fallback: Route,
     keep_root: bool,
@@ -255,12 +307,22 @@ pub struct Router {
 
 impl Router {
     pub fn new() -> Router {
-        Router { routes: [empty(); 16], len: 0, fallback: empty(),
+        Router { routes: [empty(); 16], direct: false, len: 0, fallback: empty(),
                  keep_root: true, keep_slash: false, root: MethodRouter::new(),
                  failed: false, error: RouteError::InvalidPattern }
     }
 
     pub fn has_routes(&self) -> bool { self.len != 0 }
+
+    pub(crate) fn direct_response(&self, req: &Request) -> core::Option<crate::Response> {
+        if !self.direct {
+            if let Endpoint::Handler = self.fallback.endpoint { return core::Option::None; }
+        }
+        match self.recognize(req) {
+            Ok(route) => route.call_service(),
+            Err(_) => core::Option::None,
+        }
+    }
 
     pub(crate) fn has_endpoint(&self) -> bool {
         self.has_routes() || self.fallback.methods.mask != 0
@@ -297,6 +359,9 @@ impl Router {
                     self.fail(RouteError::Conflict);
                     return;
                 }
+                // A service owns the whole path, including other methods.
+                if let Endpoint::Service(_) = route.endpoint { self.fail(RouteError::Conflict); return; }
+                if let Endpoint::Service(_) = self.routes[i].endpoint { self.fail(RouteError::Conflict); return; }
                 let methods = self.routes[i].methods.merge(route.methods);
                 if methods.conflict { self.fail(RouteError::Conflict); return; }
                 self.routes[i].methods = methods;
@@ -305,22 +370,40 @@ impl Router {
             i += 1;
         }
         if self.len == 16 { self.fail(RouteError::Capacity); return; }
+        if let Endpoint::Service(_) = route.endpoint { self.direct = true; }
         self.routes[self.len] = route;
         self.len += 1;
     }
 
-    pub fn route<const N: usize>(mut self, pattern: &[u8; N], methods: MethodRouter) -> Router {
+    pub fn route<const N: usize>(self, pattern: &[u8; N], methods: MethodRouter) -> Router {
+        self.register(pattern, methods, Endpoint::Handler)
+    }
+
+    pub fn route_service<const N: usize>(self, pattern: &[u8; N], call: ServiceFn) -> Router {
+        self.register(pattern, any(0), Endpoint::Service(call))
+    }
+
+    fn register<const N: usize>(mut self, pattern: &[u8; N], methods: MethodRouter, endpoint: Endpoint) -> Router {
         if N > 128 { self.fail(RouteError::Capacity); return self; }
         let mut route = empty();
         let mut i = 0usize;
         while i < N { route.pattern[i] = pattern[i]; i += 1; }
         route.len = N;
         route.methods = methods;
+        route.endpoint = endpoint;
         self.insert(route);
         self
     }
 
+    pub fn fallback_service(mut self, call: ServiceFn) -> Router {
+        self.fallback = empty();
+        self.fallback.methods = any(0);
+        self.fallback.endpoint = Endpoint::Service(call);
+        self
+    }
+
     pub fn fallback(mut self, id: u16) -> Router {
+        self.fallback = empty();
         self.fallback.methods = any(id);
         self
     }
@@ -385,6 +468,34 @@ impl Router {
         self.insert(route);
     }
 
+    /// Register the bare prefix, its slash form and a private catch-all.
+    /// Literal and named child routes outrank the generated wildcard.
+    pub fn nest_service<const N: usize>(mut self, prefix: &[u8; N], call: ServiceFn) -> Router {
+        if N > 123 { self.fail(RouteError::Capacity); return self; }
+        if N < 2 || prefix[0] != 47 || prefix[N-1] == 47 {
+            self.fail(RouteError::InvalidPattern);
+            return self;
+        }
+        let mut route = empty();
+        route.methods = any(0);
+        route.endpoint = Endpoint::Service(call);
+        route.nested = N;
+        route.len = N;
+        let mut i = 0usize;
+        while i < N { route.pattern[i] = prefix[i]; i += 1; }
+        // A mount prefix cannot itself end in a catch-all.
+        route.scoped = true;
+        if !route.valid() { self.fail(RouteError::InvalidPattern); return self; }
+        route.scoped = false;
+        self.insert(route);
+        self.insert_slash(route);
+        route.hidden_tail = true;
+        while i < N + 5 { route.pattern[i] = b"/{*_}"[i - N]; i += 1; }
+        route.len = i;
+        self.insert(route);
+        self
+    }
+
     pub fn nest<const N: usize>(mut self, prefix: &[u8; N], other: Router) -> Router {
         if other.failed { self.fail(other.error); return self; }
         if N > 128 { self.fail(RouteError::Capacity); return self; }
@@ -394,6 +505,7 @@ impl Router {
         }
         let mut base = empty();
         base.scoped = true;
+        base.nested = N;
         base.methods = any(0);
         base.len = N;
         let mut k = 0usize;
@@ -412,6 +524,9 @@ impl Router {
             if N > 128 - tail { self.fail(RouteError::Capacity); return self; }
             let mut route = base;
             route.scoped = child.scoped;
+            route.nested = N + child.nested;
+            route.endpoint = child.endpoint;
+            route.hidden_tail = child.hidden_tail;
             let mut j = N;
             while j < N + tail { route.pattern[j] = child.pattern[j - N]; j += 1; }
             route.len = j;
@@ -424,6 +539,7 @@ impl Router {
         }
         if other.fallback.methods.mask != 0 {
             base.methods = other.fallback.methods;
+            base.endpoint = other.fallback.endpoint;
             base.match_slash = other.keep_slash;
             base.descendants_only = !other.keep_root;
             self.insert(base);
@@ -478,6 +594,7 @@ impl<'a> PathParams<'a> {
             self.j = b + 1;
             if i < a && self.route.pattern[i] == 123 {
                 let tail = self.route.pattern[i + 1] == 42;
+                if tail && self.route.hidden_tail { break; }
                 let start = if tail { i + 2 } else { i + 1 };
                 let key = match Param::raw(&self.route.pattern, start, a - 1) {
                     Ok(k) => k, Err(e) => return Err(e),

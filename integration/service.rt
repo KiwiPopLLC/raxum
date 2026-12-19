@@ -1,4 +1,5 @@
 //! State, layer order, multiple slow clients and draining on shutdown.
+mod services;
 mod body;
 use core::Option::{None, Some};
 use raxum::{Request, Response, Router, Status};
@@ -127,6 +128,7 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let n = services::run().await; if n != 0 { return n; }
     let bodies = body::run().await; if bodies != 0 { return bodies; }
     let limited = limits().await;
     if limited != 0 { return limited; }
@@ -149,8 +151,17 @@ async fn checks() -> u8 {
     }
 }
 
+fn mounted(m: &raxum::routing::MatchedPath<'_>) -> Response {
+    let mut buf = [0u8; 64];
+    match m.uri().copy_to(&mut buf) {
+        Ok(n) => Response::text(&buf, n),
+        Err(e) => Response::error(e),
+    }
+}
+
 async fn exercise(listener: TcpListener) -> u8 {
-    let app = Router::new().route(b"/", get(1)).with_state(42u32).handler(handle)
+    let app = Router::new().route(b"/", get(1)).nest_service(b"/api/{id}", mounted)
+        .with_state(42u32).handler(handle)
         .layer(from_fn(gate)).layer(map_response(rewrite));
     let address = match listener.local_addr() { Ok(a) => a, Err(_) => return 12 };
     let mut storage = oneshot::Storage::new();
@@ -185,6 +196,11 @@ async fn expect<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool 
 
 async fn pipeline(address: SocketAddr) -> u8 {
     let mut stream = match TcpStream::connect(address).await { Ok(s) => s, Err(_) => return 30 };
+    // A service and the regular async handler share a persistent socket.
+    let mounted = b"HEAD /api/1?x=3 HTTP/1.1\r\nX-Mode: open\r\n\r\nPATCH /api/2/p%2Fx?q=3 HTTP/1.1\r\nX-Mode: open\r\n\r\n";
+    if !write(&mut stream, mounted).await { return 139; }
+    let replies = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n/p%2Fx?q=3";
+    if !expect(&mut stream, replies).await { return 140; }
     // The client waits for permission before sending a body.
     if !write(&mut stream, b"POST / HTTP/1.1\r\nExpect: 100-Con").await { return 51; }
     if !write(&mut stream, b"tinue\r\nContent-Length: 3\r\n\r\n").await { return 52; }

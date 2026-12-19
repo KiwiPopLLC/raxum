@@ -1,0 +1,121 @@
+use raxum::{Router, Response, Status};
+use raxum::routing::{get, MatchedPath, RouteError};
+use raxum::middleware::from_fn;
+use super::{status, request, gate, handle};
+
+fn outer(_m: &MatchedPath<'_>) -> Response { Response::text(b"outer", 5) }
+
+fn echo(m: &MatchedPath<'_>) -> Response {
+    let mut data = [0u8; 512];
+    let mut len = match m.uri().copy_to(&mut data) { Ok(n) => n, _ => return Response::error(Status::TooLarge) };
+    let original = match m.request().original_uri() { Ok(v) => v, Err(e) => return Response::error(e) };
+    let mut buf = [0u8; 128];
+    let n = match original.copy_to(&mut buf) { Ok(n) => n, Err(e) => return Response::error(e) };
+    if len > 125 { return Response::error(Status::TooLarge); }
+    data[len] = b'|';
+    len += 1;
+    let mut i = 0usize;
+    while i < n { data[len] = buf[i]; len += 1; i += 1; }
+    let mut part = 0usize;
+    while part < 2 {
+        data[len] = b'|';
+        len += 1;
+        let param = if part == 0 { m.as_str() } else { m.nested_path() };
+        match param {
+            Ok(v) => {
+                i = 0;
+                while i < v.len { data[len] = v.bytes[i]; len += 1; i += 1; }
+            }
+            Err(_) => { data[len] = b'-'; len += 1; }
+        }
+        part += 1;
+    }
+    Response::text(&data, len)
+}
+
+fn check<const N: usize, const M: usize>(table: &Router, wire: &[u8; N], expected: &[u8; M]) -> bool {
+    let req = request(wire);
+    let m = match table.recognize(&req) { Ok(m) => m, _ => return false };
+    if !m.is_service() { return false; }
+    let response = match m.call_service() { core::Option::Some(v) => v, _ => return false };
+    if response.len < M { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if response.bytes[response.len - M + i] != expected[i] { return false; }
+        i += 1;
+    }
+    status(response) == 200
+}
+
+fn paths() -> u8 {
+    let child = Router::new().route_service(b"/c", echo).nest_service(b"/svc", echo).fallback_service(echo);
+    let app = Router::new().route_service(b"/api/outer", outer)
+        .nest_service(b"/api", echo).nest_service(b"/org/{id}", echo)
+        .route_service(b"/raw/{*tail}", echo)
+        .nest(b"/a", Router::new().nest(b"/b", child)).fallback_service(echo);
+    if let Err(_) = app.validate() { return 100; }
+    if !check(&app, b"GET /api HTTP/1.1\r\n\r\n", b"/|/api|/api|/api") { return 101; }
+    if !check(&app, b"GET /api/ HTTP/1.1\r\n\r\n", b"/|/api/|/api/|/api") { return 102; }
+    if !check(&app, b"GET /api?x=1 HTTP/1.1\r\n\r\n", b"/?x=1|/api?x=1|/api|/api") { return 103; }
+    if !check(&app, b"GET /api/?x=1 HTTP/1.1\r\n\r\n", b"/?x=1|/api/?x=1|/api/|/api") { return 104; }
+    if !check(&app, b"GET /api/p%2Fq?q=%20 HTTP/1.1\r\n\r\n", b"/p%2Fq?q=%20|/api/p%2Fq?q=%20|-|/api") { return 105; }
+    if !check(&app, b"GET /api//b HTTP/1.1\r\n\r\n", b"//b|/api//b|-|/api") { return 106; }
+    if !check(&app, b"GET /api/outer HTTP/1.1\r\n\r\n", b"outer") { return 107; }
+    if !check(&app, b"GET /apix HTTP/1.1\r\n\r\n", b"/apix|/apix|-|-") { return 108; }
+    if !check(&app, b"GET /org/a%2Fb/stuff HTTP/1.1\r\n\r\n", b"/stuff|/org/a%2Fb/stuff|-|/org/{id}") { return 109; }
+    if !check(&app, b"GET /org/x HTTP/1.1\r\n\r\n", b"/|/org/x|/org/{id}|/org/{id}") { return 110; }
+    if !check(&app, b"GET /raw/a?x HTTP/1.1\r\n\r\n", b"/raw/a?x|/raw/a?x|/raw/{*tail}|-") { return 111; }
+    if !check(&app, b"GET /a/b/c?x HTTP/1.1\r\n\r\n", b"/c?x|/a/b/c?x|/a/b/c|/a/b") { return 112; }
+    if !check(&app, b"GET /a/b/svc/d HTTP/1.1\r\n\r\n", b"/d|/a/b/svc/d|-|/a/b/svc") { return 113; }
+    if !check(&app, b"GET /a/b/no HTTP/1.1\r\n\r\n", b"/no|/a/b/no|-|/a/b") { return 114; }
+    if !check(&app, b"GET /a/b/ HTTP/1.1\r\n\r\n", b"/a/b/|/a/b/|-|-") { return 115; }
+    if !check(&app, b"GET /a/b HTTP/1.1\r\n\r\n", b"/|/a/b|-|/a/b") { return 116; }
+    if !check(&app, b"GET /miss?test HTTP/1.1\r\n\r\n", b"/miss?test|/miss?test|-|-") { return 117; }
+    let req = request(b"GET /org/a%2Fb/info HTTP/1.1\r\n\r\n");
+    let m = match app.recognize(&req) { Ok(m) => m, _ => return 118 };
+    if !m.uri().is(b"/info") { return 119; }
+    match m.path(b"id") { Ok(v) => if !v.is(b"a/b") { return 120; }, _ => return 121 }
+    if let Ok(_) = m.path(b"_") { return 122; }
+    let mut it = m.path_params();
+    match it.next() { Ok(core::Option::Some(_)) => {}, _ => return 123 }
+    match it.next() { Ok(core::Option::None) => {}, _ => return 124 }
+    0
+}
+
+fn invalid() -> u8 {
+    if let Ok(_) = Router::new().nest_service(b"/", echo).validate() { return 125; }
+    if let Ok(_) = Router::new().nest_service(b"/api/", echo).validate() { return 126; }
+    if let Ok(_) = Router::new().nest_service(b"/{*x}", echo).validate() { return 127; }
+    match Router::new().route(b"/api", get(1)).nest_service(b"/api", echo).validate() {
+        Err(RouteError::Conflict) => {}, _ => return 128,
+    }
+    if let Ok(_) = Router::new().nest_service(b"/api", echo).route(b"/api/{*rest}", get(2)).validate() { return 129; }
+    if let Ok(_) = Router::new().route_service(b"/foo", echo).merge(Router::new().route(b"/foo", get(3))).validate() {
+        return 130;
+    }
+    let mut app = Router::new();
+    let mut i = 0usize;
+    while i < 14 {
+        let path = [b'/', b'a' + i as u8];
+        app = app.route_service(&path, echo);
+        i += 1;
+    }
+    match app.nest_service(b"/svc", echo).validate() { Err(RouteError::Capacity) => 0, _ => 131 }
+}
+
+pub async fn run() -> u8 {
+    let n = paths(); if n != 0 { return n; }
+    let n = invalid(); if n != 0 { return n; }
+    let app = Router::new().nest_service(b"/api", echo).route_service(b"/api/outer", outer);
+    let head = app.oneshot(request(b"HEAD /api/outer HTTP/1.1\r\n\r\n")).await;
+    if head.len < 5 || head.bytes[head.len - 1] != b'r' || status(head) != 200 { return 132; }
+    let service = app.into_service().route_layer(from_fn(gate));
+    if status(service.call(request(b"PATCH /api/q HTTP/1.1\r\n\r\n")).await) != 403 { return 133; }
+    if status(service.call(request(b"POST /api/q HTTP/1.1\r\nX-Mode: open\r\n\r\n")).await) != 200 { return 134; }
+    if status(service.call(request(b"GET /miss HTTP/1.1\r\n\r\n")).await) != 404 { return 135; }
+    let mixed = app.route(b"/id", get(1)).fallback_service(outer).with_state(42u32).handler(handle);
+    if status(mixed.call(request(b"GET /id HTTP/1.1\r\n\r\n")).await) != 200 { return 136; }
+    if status(mixed.call(request(b"POST /id HTTP/1.1\r\n\r\n")).await) != 405 { return 137; }
+    if status(mixed.call(request(b"GET /miss HTTP/1.1\r\n\r\n")).await) != 200 { return 138; }
+    0
+}

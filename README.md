@@ -52,6 +52,53 @@ shows the dispatch function with optional JSON.
   pattern. Unmatched paths and methods have separate errors. A failed builder
   retains its first error and refuses dispatch.
 
+### Mounting services
+
+```rattle
+use raxum::{Router, Response, Status};
+use raxum::routing::MatchedPath;
+
+fn echo(route: &MatchedPath<'_>) -> Response {
+    let mut uri = [0u8; 256];
+    match route.uri().copy_to(&mut uri) {
+        Ok(n) => Response::text(&uri, n),
+        Err(e) => Response::error(e),
+    }
+}
+
+fn routes() -> Router {
+    Router::new().route_service(b"/echo", echo)
+        .nest_service(b"/files/{tenant}", echo)
+        .fallback_service(echo)
+}
+```
+
+A service owns all methods on its path. `route_service` keeps the path
+relative to its enclosing router. `nest_service` strips the matched
+prefix, preserving the query and percent escapes. For example,
+`/files/a%2Fb/log?x=1` gives the service `/log?x=1`. The bare prefix
+and its slash form both give `/`. Use `route.request().original_uri()`
+for the original target, `route.path(b"tenant")` for the decoded capture
+and `route.nested_path()` for the mount template. The internal wildcard
+does not appear in captures or matched templates. Explicit child routes
+take precedence over the wildcard. A mount consumes three table slots
+and accepts up to 123 prefix bytes and 29 segments. Prefixes cannot
+end in a slash or contain a wildcard.
+
+Use `routes().oneshot(request).await` to get the service response before
+HEAD body suppression. Use `routes().into_service()` with Rokio's server.
+When mixing services with handler IDs, install the async dispatcher with
+`with_state(...).handler(...)`. An ID without a dispatcher returns 500.
+Direct services run inside the configured middleware. A path fallback
+does not override a method mismatch on another route.
+
+Raxum's `ServiceFn` is a synchronous function pointer borrowing the
+matched request. Stateful async work still uses the handler dispatcher.
+Tower readiness, arbitrary service futures and partial-segment captures
+are unsupported. Manual callers of `recognize` can use `is_service()`
+and `call_service()` before inspecting the handler ID. See the
+[service cases](integration/services.rt) and [network tests](integration/service.rt).
+
 ## Serving requests
 
 ```rattle
