@@ -386,5 +386,25 @@ invalid field separators, NUL in an ID or more than 1024 framed bytes.
 `response::Sse::new([event, ...]).into_response()` sends a finite batch
 with the event-stream content type and no-cache header. The entire HTTP
 response must fit 2048 bytes. Invalid frames or overflow produce HTTP 500.
-Each event occupies a fixed buffer, so keep arrays small. Long-lived
-streaming and periodic keep-alives are not implemented.
+Each event occupies a fixed buffer, so keep arrays small.
+
+For open-ended responses use `raxum_rokio::sse::Sse::new(receiver)` with a
+bounded Rokio mpsc channel of events. Call `reply(socket, &request).await`
+after `receive`. This transport helper owns one connection independently
+of the buffered router. It flushes each event, uses HTTP/1.1 chunked
+framing or HTTP/1.0 EOF framing, and closes after draining the channel.
+HEAD sends headers only. Other methods besides GET and HEAD receive 405.
+Each event still has a 1024-byte limit. Total stream length is unbounded.
+
+Enable heartbeats with `keep_alive(KeepAlive::new())`. The default comment
+is sent after 15 seconds of inactivity. Set `interval` with a Rokio duration
+or milliseconds and customize `text` or `event`. A zero interval is invalid.
+A disconnected peer is detected on a write. Without a heartbeat an idle
+producer needs cancellation or a deadline. Dropping the reply future closes
+the receiver and socket, including during a partial chunk. After headers
+are sent a bad event ends the connection without a final chunk.
+
+Build [the loopback example](examples/events/main.rt) with
+[crates-events](crates-events). It prints the port and streams 300 JSON
+events per GET, pausing after three to demonstrate keep-alive comments.
+The example handles one connection at a time with a ten-second deadline.
