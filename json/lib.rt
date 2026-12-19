@@ -75,3 +75,34 @@ impl<T: Serialize + Drop> IntoResponse for Json<T> {
         }
     }
 }
+
+impl<T> core::ops::Deref for Json<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> core::ops::DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+impl<'a, T: Deserialize> raxum::extract::FromRequest<'a> for Json<T> {
+    type Rejection = JsonRejection;
+    fn from_request(req: &'a Request) -> Result<Self, JsonRejection> {
+        Json::<T>::from_request(req)
+    }
+}
+
+impl<'a, T: Deserialize> raxum::extract::OptionalFromRequest<'a> for Json<T> {
+    type Rejection = JsonRejection;
+    fn from_request(req: &'a Request) -> Result<core::Option<Self>, JsonRejection> {
+        if !req.is_complete() { return Err(JsonRejection::BytesRejection(Status::BadRequest)); }
+        // A complete, validated request reports BadRequest for a missing
+        // header. Other errors (including an oversized value) are rejections.
+        if let Err(Status::BadRequest) = req.header(b"content-type") {
+            return Ok(core::Option::None);
+        }
+        match Json::<T>::from_request(req) {
+            Ok(body) => Ok(core::Option::Some(body)), Err(e) => Err(e),
+        }
+    }
+}
