@@ -318,3 +318,20 @@ Repeated scalar fields are errors. Repeated sequence fields, nested objects,
 lossy UTF-8 conversion and field-path error messages are not implemented.
 Numeric input uses Ravel decimal syntax after normalizing a leading plus
 and leading zeros. Encoded responses allow 1792 body bytes.
+
+### Listeners and connection limits
+
+The Rokio adapter accepts TCP and Unix listeners. Import
+`raxum_rokio::{Listener, ListenerExt}` to use `local_addr`, `tap_io`
+and `limit_connections`. The tap takes a function pointer and runs once
+per accepted stream. For example, set TCP_NODELAY there. The
+[service tests](integration/service.rt) cover cancellation, connection
+limits, Unix HTTP pipelining and graceful shutdown.
+
+`listener.limit_connections(4)` returns a Result because allocating
+the Rokio semaphore can fail. It waits for a permit before accepting.
+The returned stream holds that permit through idle periods and releases
+it on drop. Canceling an accept returns any reserved slot. A zero limit
+keeps accepts pending. The server's twelve-connection ceiling still
+applies. Listener errors propagate as signed OS errors. The caller
+retains the listener and owns cleanup for filesystem socket paths.

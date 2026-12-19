@@ -1,13 +1,68 @@
 //! Rokio adapter. Bounded, sequential HTTP/1 exchanges.
 use raxum::{Request, Response, Status};
 use rokio::net::TcpStream;
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use rokio::net::{UnixListener, UnixStream};
 
-pub async fn receive(stream: &mut TcpStream) -> Result<Request, Status> {
+/// Accept one owned connection. Listeners are borrowed for the serve loop.
+pub trait Listener {
+    type Io: AsyncRead + AsyncWrite + Drop + 'static;
+    type Addr: Drop;
+    fn accept(&self) -> impl Future<Output = Result<(Self::Io, Self::Addr), isize>> + Drop;
+    fn local_addr(&self) -> Result<Self::Addr, isize>;
+}
+
+impl Listener for TcpListener {
+    type Io = TcpStream;
+    type Addr = rokio::net::SocketAddr;
+    async fn accept(&self) -> Result<(TcpStream, Self::Addr), isize> {
+        let stream = match TcpListener::accept(self).await { Ok(s) => s, Err(e) => return Err(e) };
+        match stream.peer_addr() { Ok(a) => Ok((stream, a)), Err(e) => Err(e) }
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { TcpListener::local_addr(self) }
+}
+
+impl Listener for UnixListener {
+    type Io = UnixStream;
+    type Addr = rokio::net::unix::SocketAddr;
+    async fn accept(&self) -> Result<(UnixStream, Self::Addr), isize> { UnixListener::accept(self).await }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { UnixListener::local_addr(self) }
+}
+
+pub trait ListenerExt: Listener {
+    fn limit_connections(self, limit: usize) -> Result<ConnLimiter<Self>, isize> where Self: Drop {
+        match OwnedSemaphore::new(limit) {
+            Ok(permits) => Ok(ConnLimiter { listener: self, permits }), Err(e) => Err(e),
+        }
+    }
+    fn tap_io(self, tap: fn(&mut Self::Io)) -> TapIo<Self> { TapIo { inner: self, tap } }
+}
+impl<L: Listener> ListenerExt for L {}
+
+pub struct TapIo<L: Listener> { inner: L, tap: fn(&mut L::Io) }
+
+impl<L: Listener + Drop> Drop for TapIo<L> {
+    fn drop(&mut self) {}
+}
+
+impl<L: Listener> Listener for TapIo<L> {
+    type Io = L::Io;
+    type Addr = L::Addr;
+    async fn accept(&self) -> Result<(Self::Io, Self::Addr), isize> {
+        let (mut stream, addr) = match self.inner.accept().await { Ok(pair) => pair, Err(e) => return Err(e) };
+        (self.tap)(&mut stream);
+        Ok((stream, addr))
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { self.inner.local_addr() }
+}
+
+
+pub async fn receive<I: AsyncRead + AsyncWrite>(stream: &mut I) -> Result<Request, Status> {
     let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
     read_next(stream, &mut input).await
 }
 
-pub async fn reply(stream: &mut TcpStream, response: &Response) -> Result<(), isize> {
+pub async fn reply<I: AsyncRead + AsyncWrite>(stream: &mut I, response: &Response) -> Result<(), isize> {
     stream.write_all(&response.bytes, response.len).await
 }
 
@@ -21,7 +76,7 @@ use rokio::sync::mpsc;
 #[derive(Drop)]
 struct Pending { bytes: [u8; 1024], start: usize, end: usize }
 
-async fn read_next(stream: &mut TcpStream, input: &mut Pending) -> Result<Request, Status> {
+async fn read_next<I: AsyncRead + AsyncWrite>(stream: &mut I, input: &mut Pending) -> Result<Request, Status> {
     let mut req = Request::new();
     loop {
         if input.start == input.end {
@@ -44,7 +99,7 @@ async fn read_next(stream: &mut TcpStream, input: &mut Pending) -> Result<Reques
     }
 }
 
-async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>,
+async fn connection<S, F, I: AsyncRead + AsyncWrite + Drop + 'static>(mut stream: I, service: Service<S, F>,
     stop: mpsc::Sender<'static, u8, 1>)
     where S: Copy + Drop, F: Future<Output = Response> + Drop {
     let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
@@ -96,7 +151,7 @@ use rokio::task::JoinSet;
 // from a shutdown future fit in one Rokio wait set.
 const LIMIT: usize = 12;
 
-async fn accept_loop<S, F>(listener: &TcpListener, service: &Service<S, F>, jobs: &mut JoinSet<()>,
+async fn accept_loop<S, F, L: Listener>(listener: &L, service: &Service<S, F>, jobs: &mut JoinSet<()>,
     stop: &mpsc::Sender<'static, u8, 1>)
     -> Result<(), isize>
     where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
@@ -118,20 +173,20 @@ async fn accept_loop<S, F>(listener: &TcpListener, service: &Service<S, F>, jobs
                 rokio::future::Either::Second(stream) => stream,
             }
         };
-        let stream = match incoming { Ok(s) => s, Err(e) => return Err(e) };
+        let stream = match incoming { Ok((s, _)) => s, Err(e) => return Err(e) };
         if let Err(e) = jobs.spawn(connection(stream, service.copy(), stop.clone())) { return Err(e); }
         rokio::task::yield_now().await;
     }
 }
 
-pub async fn serve<S, F>(listener: &TcpListener, service: Service<S, F>) -> Result<(), isize>
+pub async fn serve<S, F, L: Listener>(listener: &L, service: Service<S, F>) -> Result<(), isize>
     where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
     let mut jobs = JoinSet::new();
     let (stop, _live) = match mpsc::owned_channel::<u8, 1>() { Ok(pair) => pair, Err(e) => return Err(e) };
     accept_loop(listener, &service, &mut jobs, &stop).await
 }
 
-pub async fn serve_with_graceful_shutdown<S, F, G>(listener: &TcpListener, service: Service<S, F>, shutdown: G)
+pub async fn serve_with_graceful_shutdown<S, F, G, L: Listener>(listener: &L, service: Service<S, F>, shutdown: G)
     -> Result<(), isize>
     where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
           G: Future<Output = ()> + Drop {
@@ -146,4 +201,50 @@ pub async fn serve_with_graceful_shutdown<S, F, G>(listener: &TcpListener, servi
         if let Some(Err(e)) = jobs.join_next().await { return Err(e.raw_os_error()); }
     }
     Ok(())
+}
+
+use rokio::sync::{OwnedSemaphore, OwnedSemaphorePermit, AcquireError};
+
+#[derive(Drop)]
+pub struct ConnLimiter<L> { listener: L, permits: OwnedSemaphore }
+
+#[derive(Drop)]
+pub struct ConnLimiterIo<I> { io: I, permit: OwnedSemaphorePermit }
+
+impl<L: Listener> Listener for ConnLimiter<L> {
+    type Io = ConnLimiterIo<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&self) -> Result<(Self::Io, Self::Addr), isize> {
+        // Acquire before accepting, so excess clients stay in the backlog.
+        let permit = match self.permits.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(AcquireError::Capacity) => return Err(-28),
+            Err(AcquireError::Io(e)) => return Err(e),
+            Err(AcquireError::Closed) => return Err(-32),
+        };
+        match self.listener.accept().await {
+            Ok((io, addr)) => Ok((ConnLimiterIo { io, permit }, addr)),
+            Err(e) => Err(e),
+        }
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { self.listener.local_addr() }
+}
+
+impl<I: AsyncRead> AsyncRead for ConnLimiterIo<I> {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { self.io.poll_read(cx, buf) }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.io.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+impl<I: AsyncWrite> AsyncWrite for ConnLimiterIo<I> {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.io.poll_write(cx, buf, offset, len)
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> { self.io.poll_flush(cx) }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> { self.io.poll_shutdown(cx) }
 }

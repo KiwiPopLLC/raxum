@@ -126,6 +126,12 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let limited = limits().await;
+    if limited != 0 { return limited; }
+    let unix = unix_service().await;
+    if unix != 0 { return unix; }
+    let tap = tap_check().await;
+    if tap != 0 { return tap; }
     let rc = scoped_layers().await;
     if rc != 0 { return rc; }
     let mut invalid = Router::new().with_state(42u32).handler(handle);
@@ -229,4 +235,75 @@ async fn scoped_layers() -> u8 {
     let fallback = routes.fallback(1).with_state(42u32).handler(handle).route_layer(from_fn(gate));
     if status(fallback.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 403 { return 51; }
     0
+}
+
+use raxum_rokio::{Listener, ListenerExt};
+use rokio::net::{UnixListener, UnixStream};
+use rokio::net::unix;
+use rokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn configure(stream: &mut TcpStream) { stream.set_nodelay(true); }
+
+async fn tap_check() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l.tap_io(configure), _ => return 61 };
+    let addr = match listener.local_addr() { Ok(a) => a, _ => return 62 };
+    if let Ok(_) = timeout(2, listener.accept()).await { return 63; }
+    let peer = match TcpStream::connect(addr).await { Ok(s) => s, _ => return 64 };
+    let (stream, remote) = match listener.accept().await { Ok(v) => v, _ => return 65 };
+    match peer.local_addr() { Ok(a) => if a.port() != remote.port() { return 66; }, _ => return 67 }
+    match stream.nodelay() { Ok(true) => 0, _ => 68 }
+}
+
+async fn unix_client(addr: unix::SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
+    let mut stream = match UnixStream::connect_addr(&addr).await { Ok(s) => s, _ => return 71 };
+    let input = b"GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\nConnection: close\r\n\r\n";
+    if let Err(_) = stream.write_all(input, 55).await { return 72; }
+    let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nstateHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nstate";
+    let mut out = [0u8; 256];
+    let mut at = 0usize;
+    loop {
+        let n = match stream.read(&mut out).await { Ok(0) => break, Ok(n) => n, _ => return 73 };
+        let mut i = 0usize;
+        while i < n {
+            if at >= 187 || expected[at] != out[i] { return 74; }
+            i += 1;
+            at += 1;
+        }
+    }
+    if at != 187 { return 75; }
+    if let Err(_) = sender.send(()) { return 76; }
+    0
+}
+
+async fn unix_service() -> u8 {
+    let addr = match unix::SocketAddr::from_abstract_name(b"raxum-test-serve") { Ok(a) => a, _ => return 77 };
+    let listener = match UnixListener::bind_addr(&addr) { Ok(l) => l, _ => return 78 };
+    let listener = match listener.limit_connections(2) { Ok(l) => l, _ => return 82 };
+    let addr = match listener.local_addr() { Ok(a) => a, _ => return 79 };
+    let app = Router::new().route(b"/", get(1)).with_state(42u32).handler(handle);
+    let mut storage = oneshot::Storage::new();
+    let (tx, rx) = match oneshot::channel(&mut storage) { Ok(pair) => pair, Err(_) => return 80 };
+    let server = raxum_rokio::serve_with_graceful_shutdown(&listener, app, stop(rx));
+    match rokio::join!(server, unix_client(addr, tx)) { (Ok(()), n) => n, _ => 81 }
+}
+
+async fn limits() -> u8 {
+    let tcp = match TcpListener::bind_loopback(0) { Ok(l) => l, _ => return 83 };
+    let listener = match tcp.tap_io(configure).limit_connections(1) { Ok(l) => l, _ => return 84 };
+    let addr = match listener.local_addr() { Ok(a) => a, _ => return 85 };
+    // Cancel after acquiring the slot but before a client connects.
+    if let Ok(_) = timeout(1, listener.accept()).await { return 86; }
+    let _first = match TcpStream::connect(addr).await { Ok(s) => s, _ => return 87 };
+    let mut other = {
+        let (_held, _) = match listener.accept().await { Ok(pair) => pair, _ => return 88 };
+        let client = match TcpStream::connect(addr).await { Ok(s) => s, _ => return 89 };
+        // Cancel while queued for a permit. The next accept must still progress.
+        if let Ok(_) = timeout(2, listener.accept()).await { return 90; }
+        client
+    };
+    let (mut stream, _) = match listener.accept().await { Ok(pair) => pair, _ => return 91 };
+    if let Err(_) = other.write_all(b"a", 1).await { return 92; }
+    match stream.read_u8().await { Ok(97) => {}, _ => return 93 }
+    if let Err(_) = stream.write_all(b"b", 1).await { return 94; }
+    match other.read_u8().await { Ok(98) => 0, _ => 95 }
 }
