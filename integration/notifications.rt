@@ -13,10 +13,11 @@ struct Change { id: u32 }
 async fn forward(client: &mut Client, tx: mpsc::Sender<'_, Event, 1>) -> u8 {
     let mut bytes = [0u8; 64];
     let mut doc = ravel_json::Document::<8, 64>::new();
+    let mut connection = match client.connection().await { Ok(c) => c, Err(_) => return 10 };
     let mut index = 0usize;
     while index < 3 {
-        let message = match client.next_message().await {
-            Ok(AsyncMessage::Notification(n)) => n, _ => return 11,
+        let message = match connection.next_message().await {
+            core::Option::Some(Ok(AsyncMessage::Notification(n))) => n, _ => return 11,
         };
         let len = match message.payload(&mut bytes) { Ok(n) => n, _ => return 12 };
         let decoded: Result<Change, ravel_json::Error> = ravel_json::from_slice(&bytes, len, &mut doc);

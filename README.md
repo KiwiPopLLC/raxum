@@ -424,7 +424,9 @@ The optional [notification test](integration/notifications.rt) also
 needs a sibling `rokio-postgres` checkout. Build with
 [crates-notifications](crates-notifications) and pass the port of a
 disposable trusted loopback cluster on stdin. Empty input skips live
-I/O. Two clients exchange three notifications. The test checks typed
+I/O. Two clients exchange three notifications. The listener borrows a
+PostgreSQL connection and awaits its message poller for each change.
+The test checks typed
 JSON decoding, rejection of malformed payloads, subsequent recovery,
 one-slot channel backpressure, the HTTP body and database reuse.
 
