@@ -101,6 +101,8 @@ enum Endpoint { Handler, Service(ServiceFn) }
 
 #[derive(Copy)]
 struct Route {
+    parts: [Part; 30],
+    depth: usize,
     endpoint: Endpoint,
     nested: usize,
     hidden_tail: bool,
@@ -114,6 +116,7 @@ struct Route {
 
 fn empty() -> Route {
     Route {
+        parts: [blank(); 30], depth: 0,
         endpoint: Endpoint::Handler, nested: 0, hidden_tail: false,
         scoped: false, descendants_only: false, match_slash: false,
         pattern: [0u8; 128], len: 0, methods: MethodRouter::new(),
@@ -137,93 +140,158 @@ fn equal<const N: usize, const M: usize>(a: &[u8; N], start: usize, end: usize,
     true
 }
 
+// Offsets into the original 128-byte template. Prefix and suffix count
+// *matched* bytes, so doubled literal braces each occupy just one byte.
+#[derive(Copy, Drop)]
+struct Part {
+    start: u8, end: u8, open: u8, close: u8,
+    prefix: u8, suffix: u8, tail: bool,
+}
+
+fn blank() -> Part {
+    Part { start: 0, end: 0, open: 0, close: 0, prefix: 0, suffix: 0, tail: false }
+}
+
+impl Part {
+    fn dynamic(&self) -> bool { self.open != self.end }
+    fn name(&self) -> usize { self.open as usize + if self.tail { 2usize } else { 1usize } }
+
+    fn priority(&self) -> u8 {
+        if !self.dynamic() { return 255; }
+        // A longer literal wins within a family. A standalone catch-all
+        // has the lowest priority, even when a named route also matches.
+        if self.tail && self.prefix == 0 { return 1; }
+        2 + self.prefix + self.suffix
+    }
+}
+
+fn literal<const N: usize>(pattern: &[u8; 128], mut i: usize, end: usize,
+                           bytes: &[u8; N], mut pos: usize) -> bool {
+    while i < end {
+        let c = pattern[i];
+        if pos >= N || bytes[pos] != c { return false; }
+        if c == b'{' || c == b'}' { i += 1; }
+        i += 1;
+        pos += 1;
+    }
+    true
+}
+
 impl Route {
-    fn valid(&self) -> bool {
-        if self.len == 0 || self.pattern[0] != 47 || self.methods.mask == 0 || self.methods.conflict {
-            return false;
-        }
+    // Validate once on insertion, including after joining nested templates.
+    fn compile(&mut self) -> bool {
+        if self.len == 0 || self.len > 128 || self.pattern[0] != 47 ||
+            self.methods.mask == 0 || self.methods.conflict { return false; }
+        self.depth = 0;
         let mut pos = 1usize;
-        let mut depth = 0usize;
         while pos <= self.len {
-            depth += 1;
-            if depth > 30 { return false; }
+            if self.depth == 30 { return false; }
             let end = segment(&self.pattern, pos, self.len);
-            if pos < end && self.pattern[pos] == 123 {
-                if end - pos < 3 || self.pattern[end-1] != 125 { return false; }
-                let tail = self.pattern[pos+1] == 42;
-                if tail && (self.scoped || end != self.len || end - pos < 4) { return false; }
-                let name = if tail { pos+2 } else { pos+1 };
-                let mut i = name;
-                while i < end-1 {
-                    if !token(self.pattern[i]) || self.pattern[i] == 42 { return false; }
-                    i += 1;
-                }
-                let mut prev = 1usize;
-                while prev < pos && !(tail && self.hidden_tail) {
-                    let next = segment(&self.pattern, prev, self.len);
-                    if self.pattern[prev] == 123 && equal(&self.pattern, prev+1, next-1, &self.pattern, name, end-1) {
-                        return false;
+            let mut part = Part { start: pos as u8, end: end as u8, open: end as u8,
+                close: end as u8, prefix: 0, suffix: 0, tail: false };
+            let mut i = pos;
+            while i < end {
+                let c = self.pattern[i];
+                if c <= 32 || c == 127 || c == b'?' || c == b'#' { return false; }
+                if c == b'{' || c == b'}' {
+                    if i + 1 < end && self.pattern[i + 1] == c {
+                        i += 1;
+                    } else {
+                        if c == b'}' || part.dynamic() { return false; }
+                        part.open = i as u8;
+                        part.tail = i + 1 < end && self.pattern[i + 1] == b'*';
+                        i = part.name();
+                        while i < end && self.pattern[i] != b'}' {
+                            if !token(self.pattern[i]) || self.pattern[i] == b'*' { return false; }
+                            i += 1;
+                        }
+                        if i >= end || i == part.name() { return false; }
+                        if part.tail && (self.scoped || i + 1 != self.len) { return false; }
+                        part.close = i as u8;
+                        let mut j = 0usize;
+                        while j < self.depth && !(part.tail && self.hidden_tail) {
+                            let prev = self.parts[j];
+                            if prev.dynamic() && equal(&self.pattern, prev.name(), prev.close as usize,
+                                &self.pattern, part.name(), i) { return false; }
+                            j += 1;
+                        }
+                        i += 1;
+                        continue;
                     }
-                    prev = next+1;
                 }
-            } else {
-                let mut i = pos;
-                while i < end {
-                    let c = self.pattern[i];
-                    if c <= 32 || c == 127 || c == 123 || c == 125 || c == 63 || c == 35 { return false; }
-                    i += 1;
-                }
+                if part.dynamic() { part.suffix += 1; } else { part.prefix += 1; }
+                i += 1;
             }
+            self.parts[self.depth] = part;
+            self.depth += 1;
             pos = end + 1;
         }
         true
     }
 
-    fn same_shape(&self, right: &Route) -> bool {
-        let mut i = 1usize;
-        let mut j = 1usize;
-        loop {
-            let a = segment(&self.pattern, i, self.len);
-            let b = segment(&right.pattern, j, right.len);
-            if i < a && j < b && self.pattern[i] == 123 && right.pattern[j] == 123 {
-                if (self.pattern[i+1] == 42) != (right.pattern[j+1] == 42) { return false; }
-            } else if !equal(&self.pattern, i, a, &right.pattern, j, b) { return false; }
-            if a == self.len || b == right.len { return a == self.len && b == right.len; }
-            i = a+1;
-            j = b+1;
+    // An identical shape can merge methods only for the exact same
+    // template. Mixed prefix/suffix families at a shared node are ambiguous.
+    fn collides(&self, right: &Route) -> bool {
+        let mut i = 0usize;
+        while i < self.depth && i < right.depth {
+            let a = self.parts[i];
+            let b = right.parts[i];
+            if a.dynamic() != b.dynamic() { return false; }
+            let same_prefix = equal(&self.pattern, a.start as usize, a.open as usize,
+                                    &right.pattern, b.start as usize, b.open as usize);
+            if !a.dynamic() {
+                if !same_prefix { return false; }
+            } else {
+                let same_suffix = equal(&self.pattern, a.close as usize + 1, a.end as usize,
+                                        &right.pattern, b.close as usize + 1, b.end as usize);
+                if !same_prefix || !same_suffix || a.tail != b.tail {
+                    if a.tail && a.prefix == 0 { return b.prefix == 0 && b.suffix > 0; }
+                    if b.tail && b.prefix == 0 { return a.prefix == 0 && a.suffix > 0; }
+                    if a.prefix + a.suffix == 0 || b.prefix + b.suffix == 0 { return false; }
+                    if a.tail != b.tail && same_prefix { return true; }
+                    return (a.prefix > 0 || b.prefix > 0) && (a.suffix > 0 || b.suffix > 0);
+                }
+            }
+            i += 1;
         }
+        self.depth == right.depth
     }
 
-    /// Compare segments lexicographically. A literal beats a capture, which
-    /// beats a nonempty wildcard. The 30 segment bound keeps every weight nonzero.
-    fn score(&self, req: &Request) -> u64 {
-        let mut rank = 0u64;
-        let mut weight = 1152921504606846976u64;
-        let mut i = 1usize;
-        let mut j = req.start + 1;
-        loop {
-            let a = segment(&self.pattern, i, self.len);
-            let b = segment(&req.bytes, j, req.end);
-            if i < a && self.pattern[i] == 123 {
-                if self.pattern[i+1] == 42 {
-                    return if j < req.end { rank + weight } else { 0 };
-                }
-                if j == b { return 0; }
-                rank += 2 * weight;
-            } else {
-                if !equal(&self.pattern, i, a, &req.bytes, j, b) { return 0; }
-                rank += 3 * weight;
-            }
-            if a == self.len && b == req.end {
-                return if self.descendants_only { 0 } else { rank };
-            }
-            // A nested fallback also matches a nonempty remainder.
-            if self.scoped && a == self.len && (self.match_slash || b + 1 < req.end) { return rank; }
-            if a == self.len || b == req.end { return 0; }
-            weight /= 4;
-            i = a + 1;
-            j = b + 1;
+    fn outranks(&self, other: &Route) -> bool {
+        let mut i = 0usize;
+        while i < self.depth && i < other.depth {
+            let a = self.parts[i].priority();
+            let b = other.parts[i].priority();
+            if a != b { return a > b; }
+            i += 1;
         }
+        if self.depth != other.depth { return self.depth > other.depth; }
+        other.scoped && !self.scoped
+    }
+
+    fn accepts(&self, req: &Request) -> bool {
+        let mut j = req.start + 1;
+        let mut i = 0usize;
+        while i < self.depth {
+            let part = self.parts[i];
+            let end = if part.tail { req.end } else { segment(&req.bytes, j, req.end) };
+            let fixed = part.prefix as usize + part.suffix as usize;
+            if j > end { return false; }
+            if part.dynamic() {
+                if end - j <= fixed { return false; }
+                if !literal(&self.pattern, part.close as usize + 1, part.end as usize,
+                            &req.bytes, end - part.suffix as usize) { return false; }
+            } else if end - j != fixed { return false; }
+            if !literal(&self.pattern, part.start as usize, part.open as usize, &req.bytes, j) { return false; }
+            i += 1;
+            if i == self.depth {
+                if end == req.end { return !self.descendants_only; }
+                return self.scoped && (self.match_slash || end + 1 < req.end);
+            }
+            if end == req.end { return false; }
+            j = end + 1;
+        }
+        false
     }
 }
 
@@ -267,23 +335,11 @@ impl<'a> MatchedPath<'a> {
     }
 
     pub fn path<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
-        let route = self.route;
-        let req = self.request;
-        let mut i = 1usize;
-        let mut j = req.start + 1;
-        while i <= route.len {
-            let a = segment(&route.pattern, i, route.len);
-            let b = segment(&req.bytes, j, req.end);
-            if i < a && route.pattern[i] == 123 {
-                let tail = route.pattern[i+1] == 42;
-                if tail && route.hidden_tail { break; }
-                let start = if tail { i+2 } else { i+1 };
-                if equal(&route.pattern, start, a-1, name, 0, N) {
-                    return Param::decode(req, j, if tail { req.end } else { b }, false);
-                }
+        let mut params = self.path_params();
+        while let core::Option::Some((part, start, end)) = params.range() {
+            if equal(&self.route.pattern, part.name(), part.close as usize, name, 0, N) {
+                return Param::decode(self.request, start, end, false);
             }
-            i = a + 1;
-            j = b + 1;
         }
         Err(Status::BadRequest)
     }
@@ -335,7 +391,7 @@ impl Router {
         if self.fallback.methods.mask != 0 { return true; }
         let mut i = 0usize;
         while i < self.len {
-            if self.routes[i].score(req) > 0 { return true; }
+            if self.routes[i].accepts(req) { return true; }
             i += 1;
         }
         false
@@ -349,12 +405,12 @@ impl Router {
         if !self.failed { self.error = error; self.failed = true; }
     }
 
-    fn insert(&mut self, route: Route) {
+    fn insert(&mut self, mut route: Route) {
         if self.failed { return; }
-        if !route.valid() { self.fail(RouteError::InvalidPattern); return; }
+        if !route.compile() { self.fail(RouteError::InvalidPattern); return; }
         let mut i = 0usize;
         while i < self.len {
-            if self.routes[i].scoped == route.scoped && self.routes[i].same_shape(&route) {
+            if self.routes[i].scoped == route.scoped && self.routes[i].collides(&route) {
                 if !equal(&self.routes[i].pattern, 0, self.routes[i].len, &route.pattern, 0, route.len) {
                     self.fail(RouteError::Conflict);
                     return;
@@ -485,7 +541,7 @@ impl Router {
         while i < N { route.pattern[i] = prefix[i]; i += 1; }
         // A mount prefix cannot itself end in a catch-all.
         route.scoped = true;
-        if !route.valid() { self.fail(RouteError::InvalidPattern); return self; }
+        if !route.compile() { self.fail(RouteError::InvalidPattern); return self; }
         route.scoped = false;
         self.insert(route);
         self.insert_slash(route);
@@ -510,7 +566,7 @@ impl Router {
         base.len = N;
         let mut k = 0usize;
         while k < N { base.pattern[k] = prefix[k]; k += 1; }
-        if !base.valid() { self.fail(RouteError::InvalidPattern); return self; }
+        if !base.compile() { self.fail(RouteError::InvalidPattern); return self; }
         if other.root.mask != 0 {
             let mut explicit = base;
             explicit.scoped = false;
@@ -550,15 +606,15 @@ impl Router {
     pub fn recognize<'a>(&'a self, req: &'a Request) -> Result<MatchedPath<'a>, Status> {
         if self.failed { return Err(Status::Internal); }
         if !req.complete { return Err(Status::BadRequest); }
-        let mut best = 0u64;
-        let mut idx = 0usize;
+        let mut idx = self.len;
         let mut i = 0usize;
         while i < self.len {
-            let score = self.routes[i].score(req);
-            if score > best || (score == best && self.routes[idx].scoped && !self.routes[i].scoped) { idx = i; best = score; }
+            if self.routes[i].accepts(req) && (idx == self.len || self.routes[i].outranks(&self.routes[idx])) {
+                idx = i;
+            }
             i += 1;
         }
-        if best == 0 {
+        if idx == self.len {
             if self.fallback.methods.mask == 0 { return Err(Status::NotFound); }
             return Ok(MatchedPath { handler: self.fallback.methods.handlers[8],
                                     route: &self.fallback, request: req });
@@ -579,32 +635,37 @@ pub struct PathParams<'a> { route: &'a Route, req: &'a Request, i: usize, j: usi
 
 impl<'a> MatchedPath<'a> {
     pub fn path_params(&self) -> PathParams<'a> {
-        PathParams { route: self.route, req: self.request, i: 1, j: self.request.start + 1 }
+        PathParams { route: self.route, req: self.request, i: 0, j: self.request.start + 1 }
     }
 }
 
 impl<'a> PathParams<'a> {
-    pub fn next(&mut self) -> Result<core::Option<(Param, Param)>, Status> {
-        while self.i <= self.route.len {
-            let i = self.i;
-            let j = self.j;
-            let a = segment(&self.route.pattern, i, self.route.len);
-            let b = segment(&self.req.bytes, j, self.req.end);
-            self.i = a + 1;
-            self.j = b + 1;
-            if i < a && self.route.pattern[i] == 123 {
-                let tail = self.route.pattern[i + 1] == 42;
-                if tail && self.route.hidden_tail { break; }
-                let start = if tail { i + 2 } else { i + 1 };
-                let key = match Param::raw(&self.route.pattern, start, a - 1) {
-                    Ok(k) => k, Err(e) => return Err(e),
-                };
-                let end = if tail { self.req.end } else { b };
-                let value = match Param::decode_bytes(self.req, j, end, false, true) {
-                    Ok(v) => v, Err(e) => return Err(e),
-                };
-                return Ok(core::Option::Some((key, value)));
+    // Only a successful match creates this iterator. The matcher checked
+    // both fixed widths against each raw (still percent-encoded) segment.
+    fn range(&mut self) -> core::Option<(Part, usize, usize)> {
+        while self.i < self.route.depth {
+            let part = self.route.parts[self.i];
+            let start = self.j;
+            let end = if part.tail { self.req.end } else { segment(&self.req.bytes, start, self.req.end) };
+            self.i += 1;
+            self.j = end + 1;
+            if part.tail && self.route.hidden_tail { break; }
+            if part.dynamic() {
+                return core::Option::Some((part, start + part.prefix as usize, end - part.suffix as usize));
             }
+        }
+        core::Option::None
+    }
+
+    pub fn next(&mut self) -> Result<core::Option<(Param, Param)>, Status> {
+        if let core::Option::Some((part, start, end)) = self.range() {
+            let key = match Param::raw(&self.route.pattern, part.name(), part.close as usize) {
+                Ok(k) => k, Err(e) => return Err(e),
+            };
+            let value = match Param::decode_bytes(self.req, start, end, false, true) {
+                Ok(v) => v, Err(e) => return Err(e),
+            };
+            return Ok(core::Option::Some((key, value)));
         }
         Ok(core::Option::None)
     }

@@ -48,6 +48,8 @@ fn check<const N: usize, const M: usize>(table: &Router, wire: &[u8; N], expecte
 }
 
 fn paths() -> u8 {
+    let partial = Router::new().nest_service(b"/x{a}x", echo);
+    if !check(&partial, b"GET /xax/bar HTTP/1.1\r\n\r\n", b"/bar|/xax/bar|-|/x{a}x") { return 119; }
     let child = Router::new().route_service(b"/c", echo).nest_service(b"/svc", echo).fallback_service(echo);
     let app = Router::new().route_service(b"/api/outer", outer)
         .nest_service(b"/api", echo).nest_service(b"/org/{id}", echo)

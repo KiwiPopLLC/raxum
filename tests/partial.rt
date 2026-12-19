@@ -1,0 +1,44 @@
+use raxum::{Router, Status};
+use raxum::routing::{get, post, RouteError};
+use super::{dispatch, request};
+
+fn priority(app: &Router) -> bool {
+    let wrong = request(b"POST /i/x.long.png HTTP/1.1\r\n\r\n");
+    match app.recognize(&wrong) { Err(Status::Allow(3)) => {}, _ => return false }
+    dispatch(app, b"GET /i/logo.png HTTP/1.1\r\n\r\n") == 1 &&
+    dispatch(app, b"GET /i/x.long.png HTTP/1.1\r\n\r\n") == 2 &&
+    dispatch(app, b"GET /i/.long.png HTTP/1.1\r\n\r\n") == 3 &&
+    dispatch(app, b"POST /i/.png HTTP/1.1\r\n\r\n") == 4
+}
+
+fn invalid<const N: usize>(pattern: &[u8; N]) -> bool {
+    match Router::new().route(pattern, get(1)).validate() {
+        Err(RouteError::InvalidPattern) => true, _ => false
+    }
+}
+
+pub fn run() -> u8 {
+    let a = Router::new().route(b"/i/logo.png", get(1)).route(b"/i/{file}.long.png", get(2))
+        .route(b"/i/{name}.png", get(3)).route(b"/i/{any}", post(4));
+    let b = Router::new().route(b"/i/{any}", post(4)).route(b"/i/{name}.png", get(3))
+        .route(b"/i/{file}.long.png", get(2)).route(b"/i/logo.png", get(1));
+    if !priority(&a) || !priority(&b) { return 221; }
+    let app = Router::new().nest(b"/p{page}", Router::new().route(b"/img-{id}.png", get(5)))
+        .route(b"/log-{*tail}", get(6)).route(b"/{{id}}", get(7))
+        .route(b"/new-{id}", get(8)).route(b"/new-x{id}", get(9));
+    if dispatch(&app, b"GET /p7/img-.png HTTP/1.1\r\n\r\n") != 0 { return 222; }
+    if dispatch(&app, b"GET /{id} HTTP/1.1\r\n\r\n") != 7 { return 223; }
+    if dispatch(&app, b"GET /new-xy HTTP/1.1\r\n\r\n") != 9 { return 224; }
+    if dispatch(&app, b"GET /new-x HTTP/1.1\r\n\r\n") != 8 { return 225; }
+    let req = request(b"GET /p7/img-a%2Fb.png?x HTTP/1.1\r\n\r\n");
+    let m = match app.recognize(&req) { Ok(m) => m, _ => return 226 };
+    match m.as_str() { Ok(v) => if !v.is(b"/p{page}/img-{id}.png") { return 227; }, _ => return 228 }
+    match m.path(b"id") { Ok(v) => if !v.is(b"a/b") { return 229; }, _ => return 230 }
+    let log = request(b"GET /log-a/b HTTP/1.1\r\n\r\n");
+    let logs = match app.recognize(&log) { Ok(m) => m, _ => return 231 };
+    match logs.path(b"tail") { Ok(v) => if !v.is(b"a/b") { return 232; }, _ => return 233 }
+    if !invalid(b"/x{id}{n}") || !invalid(b"/a{*tail}.txt") || !invalid(b"/x}") ||
+       !invalid(b"/x{}") || !invalid(b"/x{a") { return 234; }
+    let bad = Router::new().route(b"/x{a}", get(1)).route(b"/{b}.txt", get(2));
+    match bad.validate() { Err(RouteError::Conflict) => 0, _ => 235 }
+}

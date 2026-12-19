@@ -33,8 +33,11 @@ shows the dispatch function with optional JSON.
 - Combine `get`, `head`, `post`, `put`, `patch`, `delete`, `options`, `trace`
   and `any` on a single path. GET supplies a default HEAD handler.
   Call `response.for_request(&request)` to omit the HEAD body.
-- Static segments take precedence over `{name}`, then a final nonempty
-  `{*tail}`. The router chooses the path before the method. Retrieve named
+- Each segment accepts one nonempty capture, including `/img-{id}.png`.
+  Double literal braces as in `/{{id}}`. Static segments win, followed by
+  captures with the longest matching literal prefix or suffix, then a
+  plain `{name}`. A final `{*tail}` can span slashes, including after a
+  literal prefix such as `/log-{*tail}`. The router chooses the path before the method. Retrieve named
   captures with `matched.path(b"name")`. Escaped slashes decode after matching.
 - `merge` combines routers. By default `nest` maps the child's `/` to
   the prefix itself. Configure the child with `without_slash_route()`
@@ -51,6 +54,9 @@ shows the dispatch function with optional JSON.
   fallback prefixes and separate slash routes, 128 bytes and 30 segments per
   pattern. Unmatched paths and methods have separate errors. A failed builder
   retains its first error and refuses dispatch.
+- Capture names must be unique within a pattern and use HTTP token bytes
+  excluding `*`. Unlike Axum’s matchit router, Raxum allows sibling
+  `/{id}` and `/{*rest}` routes. The single segment wins when both match.
 
 ### Mounting services
 
@@ -94,8 +100,7 @@ does not override a method mismatch on another route.
 
 Raxum's `ServiceFn` is a synchronous function pointer borrowing the
 matched request. Stateful async work still uses the handler dispatcher.
-Tower readiness, arbitrary service futures and partial-segment captures
-are unsupported. Manual callers of `recognize` can use `is_service()`
+Tower readiness and arbitrary service futures are unsupported. Manual callers of `recognize` can use `is_service()`
 and `call_service()` before inspecting the handler ID. See the
 [service cases](integration/services.rt) and [network tests](integration/service.rt).
 

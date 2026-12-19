@@ -265,6 +265,8 @@ fn text<const N: usize>(v: &ravel::Text, expected: &[u8; N]) -> bool {
 }
 
 fn paths() -> u8 {
+    let photo: Result<Pair, Status> = capture(b"/p{page}/img-{name}.png", b"GET /p007/img-a%2Fb.png HTTP/1.1\r\n\r\n");
+    match photo { Ok(p) => if p.page != 7 || !text(&p.name, b"a/b") { return 121; }, _ => return 122 }
     let a: Result<Pair, Status> = capture(b"/a/{page}/{name}", b"GET /a/007/a+b%2Fc HTTP/1.1\r\n\r\n");
     match a { Ok(p) => if p.page != 7 || !text(&p.name, b"a+b/c") { return 101; }, _ => return 102 }
     let b: Result<(u8, ravel::Text), Status> = capture(b"/b/{page}/{name}", b"GET /b/7/a%20b HTTP/1.1\r\n\r\n");
