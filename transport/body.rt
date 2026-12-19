@@ -71,7 +71,25 @@ impl<'a, I> Body<'a, I> {
 
 impl<'a, I: AsyncRead + AsyncWrite> BodyDataStream<'a, I> {
     pub async fn next(&mut self) -> Result<core::Option<Bytes>, Error> {
-        let body = &mut self.body;
+        self.body.try_next().await
+    }
+
+    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        self.body.decoder.trailer(name)
+    }
+}
+
+pub trait TryStream {
+    fn try_next(&mut self) -> impl Future<Output = Result<core::Option<Bytes>, Error>> + Drop;
+}
+
+impl<'a, I: AsyncRead + AsyncWrite> TryStream for BodyDataStream<'a, I> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> { self.next().await }
+}
+
+impl<'a, I: AsyncRead + AsyncWrite> TryStream for Body<'a, I> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        let body = self;
         if body.failed { return Err(Error::Closed); }
         loop {
             let chunk = body.decoder.data();
@@ -86,27 +104,84 @@ impl<'a, I: AsyncRead + AsyncWrite> BodyDataStream<'a, I> {
             }
         }
     }
-
-    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
-        self.body.decoder.trailer(name)
-    }
 }
 
 /// Consume a body into caller storage with an additional collection limit.
-pub async fn to_bytes<'a, I: AsyncRead + AsyncWrite + Drop, const N: usize>(
-    body: Body<'a, I>, limit: usize, out: &mut [u8; N],
+pub async fn to_bytes<S: TryStream + Drop, const N: usize>(
+    mut stream: S, limit: usize, out: &mut [u8; N],
 ) -> Result<usize, Error> {
-    let mut stream = body.into_data_stream();
     let mut used = 0usize;
     loop {
-        let data = match stream.next().await {
+        let data = match stream.try_next().await {
             Ok(Some(v)) => v, Ok(None) => return Ok(used), Err(e) => return Err(e),
         };
+        if data.len > 1024 { return Err(Error::Io(-22)); }
         if data.len > limit - used || data.len > N - used {
             return Err(Error::Http(Status::PayloadTooLarge));
         }
         let mut i = 0usize;
         while i < data.len { out[used + i] = data.bytes[i]; i += 1; }
         used += data.len;
+    }
+}
+
+/// A pull source of fallible binary frames. Dropping the body drops the source.
+#[derive(Drop)]
+pub struct StreamBody<S> { stream: S, done: bool }
+
+impl Body<'static, ()> {
+    pub fn from_stream<S: TryStream + Drop>(stream: S) -> StreamBody<S> {
+        StreamBody { stream, done: false }
+    }
+}
+
+impl<'a, const N: usize> TryStream for rokio::sync::mpsc::Receiver<'a, Bytes, N> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        match self.recv().await {
+            Ok(data) => Ok(Some(data)),
+            Err(rokio::sync::mpsc::error::RecvError::Disconnected) => Ok(None),
+            Err(rokio::sync::mpsc::error::RecvError::Io(e)) => Err(Error::Io(e)),
+        }
+    }
+}
+
+impl<S: TryStream + Drop> TryStream for StreamBody<S> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        if self.done { return Ok(None); }
+        match self.stream.try_next().await {
+            Ok(None) => { self.done = true; Ok(None) },
+            Ok(Some(data)) => if data.len > 1024 { Err(Error::Io(-22)) } else { Ok(Some(data)) },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<S: TryStream + Drop> StreamBody<S> {
+    pub fn into_data_stream(self) -> Self { self }
+    pub async fn next(&mut self) -> Result<core::Option<Bytes>, Error> { self.try_next().await }
+    pub fn is_end_stream(&self) -> bool { self.done }
+
+    /// Send a binary 200 response. The connection belongs to this response.
+    /// Drop it on failure without writing the final chunk.
+    pub async fn reply<I: AsyncWrite + Drop>(mut self, mut io: I, req: &Request) -> Result<(), Error> {
+        let chunked = !req.is_http_10();
+        let head = req.method() == raxum::http::Method::HEAD;
+        if let Err(e) = super::framing::start(&mut io, chunked, head).await { return Err(Error::Io(e)); }
+        let headers = b"Connection: close\r\n\r\n";
+        if let Err(e) = super::framing::send(&mut io, headers).await { return Err(Error::Io(e)); }
+        if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+        if !head {
+            loop {
+                let data = match self.next().await {
+                    Ok(Some(v)) => v, Ok(None) => break, Err(e) => return Err(e),
+                };
+                if let Err(e) = super::framing::data(&mut io, chunked, &data.bytes, data.len).await {
+                    return Err(Error::Io(e));
+                }
+            }
+            if let Err(e) = super::framing::end(&mut io, chunked).await { return Err(Error::Io(e)); }
+            if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+        }
+        match io.shutdown().await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
     }
 }

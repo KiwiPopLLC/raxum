@@ -55,15 +55,8 @@ impl<'a, const N: usize> Sse<'a, N> {
             if let Err(e) = io.write_all(&response.bytes, response.len).await { return Err(Error::Io(e)); }
             return finish(&mut io).await;
         }
-        let result = if !chunked {
-            send(&mut io, b"HTTP/1.0 200 OK\r\n").await
-        } else if head {
-            send(&mut io, b"HTTP/1.1 200 OK\r\n").await
-        } else {
-            send(&mut io, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n").await
-        };
-        if let Err(e) = result { return Err(Error::Io(e)); }
-        if let Err(e) = send(&mut io,
+        if let Err(e) = super::framing::start(&mut io, chunked, head).await { return Err(Error::Io(e)); }
+        if let Err(e) = super::framing::send(&mut io,
             b"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").await {
             return Err(Error::Io(e));
         }
@@ -87,44 +80,16 @@ impl<'a, const N: usize> Sse<'a, N> {
             let (bytes, len) = match event.finalize() {
                 Ok(frame) => frame, Err(e) => return Err(Error::Event(e)),
             };
-            // Empty raw events must not be mistaken for the terminating chunk.
-            if len == 0 { continue; }
-            if chunked {
-                if let Err(e) = chunk_size(&mut io, len).await { return Err(Error::Io(e)); }
+            if let Err(e) = super::framing::data(&mut io, chunked, &bytes, len).await {
+                return Err(Error::Io(e));
             }
-            if let Err(e) = io.write_all(&bytes, len).await { return Err(Error::Io(e)); }
-            if chunked {
-                if let Err(e) = send(&mut io, b"\r\n").await { return Err(Error::Io(e)); }
-            }
-            if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
         }
-        if chunked {
-            if let Err(e) = send(&mut io, b"0\r\n\r\n").await { return Err(Error::Io(e)); }
-        }
+        if let Err(e) = super::framing::end(&mut io, chunked).await { return Err(Error::Io(e)); }
         finish(&mut io).await
     }
-}
-
-async fn send<I: AsyncWrite, const N: usize>(io: &mut I, bytes: &[u8; N]) -> Result<(), isize> {
-    io.write_all(bytes, N).await
 }
 
 async fn finish<I: AsyncWrite>(io: &mut I) -> Result<(), Error> {
     if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
     match io.shutdown().await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
-}
-
-async fn chunk_size<I: AsyncWrite>(io: &mut I, len: usize) -> Result<(), isize> {
-    let mut buf = [0u8; 18];
-    let mut i = 0usize;
-    let mut divisor = 1usize;
-    while divisor <= len / 16 { divisor *= 16; }
-    while divisor != 0 {
-        buf[i] = b"0123456789abcdef"[(len / divisor) % 16];
-        i += 1;
-        divisor /= 16;
-    }
-    buf[i] = 13;
-    buf[i + 1] = 10;
-    io.write_all(&buf, i + 2).await
 }

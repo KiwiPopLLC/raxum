@@ -1,7 +1,7 @@
 //! Streaming and buffered requests share the framing state machine.
 use super::{Request, Status, Param};
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 pub struct Bytes {
     pub bytes: [u8; 1024],
     pub len: usize,

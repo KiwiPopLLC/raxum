@@ -1,0 +1,52 @@
+//! Close-delimited HTTP/1.0 or chunked HTTP/1.1 streaming responses.
+use rokio::io::{AsyncWrite, AsyncWriteExt};
+
+pub(super) async fn start<I: AsyncWrite>(io: &mut I, chunked: bool, head: bool) -> Result<(), isize> {
+    if !chunked {
+        send(io, b"HTTP/1.0 200 OK\r\n").await
+    } else if head {
+        send(io, b"HTTP/1.1 200 OK\r\n").await
+    } else {
+        send(io, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n").await
+    }
+}
+
+pub(super) async fn data<I: AsyncWrite, const N: usize>(
+    io: &mut I, chunked: bool, bytes: &[u8; N], len: usize,
+) -> Result<(), isize> {
+    // An empty frame does not signal end of stream.
+    if len == 0 { return Ok(()); }
+    if len > N { return Err(-22); }
+    if chunked {
+        if let Err(e) = chunk_size(io, len).await { return Err(e); }
+    }
+    if let Err(e) = io.write_all(bytes, len).await { return Err(e); }
+    if chunked {
+        if let Err(e) = send(io, b"\r\n").await { return Err(e); }
+    }
+    io.flush().await
+}
+
+pub(super) async fn end<I: AsyncWrite>(io: &mut I, chunked: bool) -> Result<(), isize> {
+    if chunked { return send(io, b"0\r\n\r\n").await; }
+    Ok(())
+}
+
+pub(super) async fn send<I: AsyncWrite, const N: usize>(io: &mut I, bytes: &[u8; N]) -> Result<(), isize> {
+    io.write_all(bytes, N).await
+}
+
+async fn chunk_size<I: AsyncWrite>(io: &mut I, len: usize) -> Result<(), isize> {
+    let mut buf = [0u8; 18];
+    let mut i = 0usize;
+    let mut divisor = 1usize;
+    while divisor <= len / 16 { divisor *= 16; }
+    while divisor != 0 {
+        buf[i] = b"0123456789abcdef"[(len / divisor) % 16];
+        i += 1;
+        divisor /= 16;
+    }
+    buf[i] = 13;
+    buf[i + 1] = 10;
+    io.write_all(&buf, i + 2).await
+}

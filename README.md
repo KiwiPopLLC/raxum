@@ -473,3 +473,30 @@ without I/O. Drain `data()` before resuming `push_from` at its returned
 offset. [Split-input tests](tests/stream.rt) cover fixed and chunked data.
 [Transport checks](integration/body.rt) exercise cancellation, pipelining
 and limits. Router handlers, JSON and multipart extraction still buffer input.
+
+## Streaming responses
+
+The [download example](examples/download/main.rt) uses
+`manifest=crates-download`. It prints a loopback port. Run
+`curl -sS http://127.0.0.1:$port/ | wc -c` to receive 2,097,171 binary
+bytes. Use `/empty` for an empty response or `/fail` to interrupt the
+transfer after 1,024 bytes.
+
+`raxum_rokio::body::Body::from_stream(source)` accepts a Rokio
+`mpsc::Receiver<Bytes, N>`, a request data stream, or a custom
+`body::TryStream`. Its async `try_next` returns `Result<Option<Bytes>, Error>`.
+Each frame has a 1,024-byte buffer and a valid prefix length. A larger
+length fails with `Error::Io(-22)`. There is no total response limit.
+Use `into_data_stream().next().await` to pull individual frames or
+`body::to_bytes(body, limit, &mut out).await` for bounded collection.
+
+Call `body.reply(socket, &request).await` to send a standalone HTTP 200
+response. It owns the connection and closes it after one response. It
+sets no media type. HEAD skips the source entirely. Empty frames produce
+no wire data. Each nonempty write finishes before the next pull. A source
+error interrupts HTTP/1.1 chunking without a terminator. HTTP/1.0 uses
+EOF, so the client cannot distinguish a truncated body from success.
+Canceling the reply drops its source and socket. An idle source may not
+detect a disconnected client until the next write. Use an outer timeout
+to bound the wait. Streaming responses currently bypass buffered router
+handlers and their middleware.

@@ -76,6 +76,8 @@ async fn pipeline(chunked: bool) -> u8 {
 }
 
 pub async fn run() -> u8 {
+    let rc = replies().await; if rc != 0 { return rc; }
+    let rc = download().await; if rc != 0 { return rc; }
     let negative = errors().await; if negative != 0 { return negative; }
     let canceled = resume().await; if canceled != 0 { return canceled; }
     let fixed = pipeline(false).await;
@@ -140,4 +142,95 @@ async fn errors() -> u8 {
     if !send(&mut peer, b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\nxGET / HTTP/1.1\r\n\r\n").await { return 53; }
     if let Err(_) = conn.receive(1).await { return 54; }
     match conn.receive(1).await { Err(Error::Closed) => 0, _ => 55 }
+}
+
+use raxum_rokio::body::{Body, Bytes};
+use rokio::sync::mpsc;
+fn release<T: Drop>(_item: T) {}
+
+async fn download() -> u8 {
+    let (tx, rx) = match mpsc::owned_channel::<Bytes, 2>() { Ok(v) => v, _ => return 60 };
+    let mut stream = Body::from_stream(rx).into_data_stream();
+    if let Ok(_) = rokio::time::timeout(1, stream.next()).await { return 61; }
+    let mut data = Bytes { bytes: [0u8; 1024], len: 3 };
+    data.bytes[1] = 255;
+    if let Err(_) = tx.try_send(data) { return 62; }
+    if let Err(_) = tx.try_send(data) { return 63; }
+    if let Ok(_) = tx.try_send(data) { return 64; }
+    release(tx);
+    match stream.next().await {
+        Ok(Some(b)) => if b.len != 3 || b.bytes[1] != 255 { return 65; }, _ => return 66,
+    }
+    let mut out = [0u8; 3];
+    match to_bytes(stream, 3, &mut out).await { Ok(3) => {}, _ => return 67 }
+    if out[1] != 255 { return 68; }
+    let (tx, rx) = match mpsc::owned_channel::<Bytes, 1>() { Ok(v) => v, _ => return 69 };
+    if let Err(_) = tx.try_send(data) { return 70; }
+    match to_bytes(Body::from_stream(rx), 2, &mut out).await {
+        Err(Error::Http(Status::PayloadTooLarge)) => {}, _ => return 71,
+    }
+    if !tx.is_closed() { return 72; }
+    let (tx, rx) = match mpsc::owned_channel::<Bytes, 1>() { Ok(v) => v, _ => return 73 };
+    data.len = 1025;
+    if let Err(_) = tx.try_send(data) { return 74; }
+    let mut body = Body::from_stream(rx);
+    match body.next().await { Err(Error::Io(-22)) => {}, _ => return 75 }
+    release(tx);
+    match body.next().await { Ok(None) => {}, _ => return 76 }
+    if !body.is_end_stream() { return 77; }
+    0
+}
+
+#[derive(Drop)]
+struct Frames { at: usize, fail: bool }
+impl raxum_rokio::body::TryStream for Frames {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        if self.at == 2 {
+            if self.fail { return Err(Error::Io(-5)); }
+            return Ok(None);
+        }
+        let mut data = Bytes { bytes: [0u8; 1024], len: 0 };
+        if self.at == 1 {
+            data.len = 3;
+            data.bytes[1] = 255;
+        }
+        self.at += 1;
+        Ok(Some(data))
+    }
+}
+
+async fn wire<const N: usize, const M: usize>(
+    request: &[u8; N], fail: bool, expected: &[u8; M],
+) -> bool {
+    let mut req = raxum::Request::new();
+    match req.push(request, N) { Ok(true) => {}, _ => return false }
+    let (io, mut peer) = match duplex(1) { Ok(v) => v, _ => return false };
+    let body = Body::from_stream(Frames { at: 0, fail });
+    let mut out = [0u8; 256];
+    let mut used = 0usize;
+    let (result, read) = rokio::future::join(
+        body.reply(io, &req), peer.read_to_end(&mut out, &mut used),
+    ).await;
+    match result {
+        Ok(()) => if fail && req.method() != raxum::http::Method::HEAD { return false; },
+        Err(Error::Io(-5)) => if !fail || req.method() == raxum::http::Method::HEAD { return false; },
+        _ => return false,
+    }
+    if let Err(_) = read { return false; }
+    if used != M { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if out[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+async fn replies() -> u8 {
+    let get = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    if !wire(get, false, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\n\x00\xff\x00\r\n0\r\n\r\n").await { return 78; }
+    if !wire(get, true, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\n\x00\xff\x00\r\n").await { return 79; }
+    if !wire(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", true, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await { return 80; }
+    if !wire(b"GET / HTTP/1.0\r\n\r\n", false, b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n\x00\xff\x00").await { return 81; }
+    0
 }
