@@ -27,7 +27,9 @@ let app = Router::new()
     .route(b"/body", post(4));
 ```
 
-Check `app.validate()` before serving. Use `app.recognize(&request)` and match
+Check `app.validate()` before serving. Use [typed handlers](#typed-handlers)
+to extract arguments automatically. For manual dispatch, use
+`app.recognize(&request)` and match
 the resulting `handler` ID to call an async function. Explicit `u16` IDs let
 handlers keep distinct Rattle future types. The [example](examples/hello/main.rt)
 shows the dispatch function with optional JSON.
@@ -109,6 +111,61 @@ matched request. Stateful async work still uses the handler dispatcher.
 Tower readiness and arbitrary service futures are unsupported. Manual callers of `recognize` can use `is_service()`
 and `call_service()` before inspecting the handler ID. See the
 [service cases](integration/services.rt) and [network tests](integration/service.rt).
+
+## Typed handlers
+
+The `handlers!` macro generates an async dispatcher for a group of handler
+IDs. Supply the application state type and one label per argument.
+The function signature determines each extractor and response type.
+Labels are identifiers for readability. The dispatcher accepts zero to
+16 arguments per function.
+
+```rattle
+use raxum::{Router, extract::State, routing::post};
+use raxum_json::{Json, Path, Query};
+use ravel::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Data { n: u32 }
+
+async fn create(base: State<u32>, id: Path<u32>, q: Query<Data>, data: Json<Data>)
+    -> (u16, Json<Data>) {
+    (201, Json(Data { n: base.0 + id.0 + q.0.n + data.0.n }))
+}
+
+raxum::handlers! {
+    dispatch(u32) {
+        1 => create(base, id, query, data),
+    }
+}
+
+async fn serve(listener: &rokio::net::TcpListener) -> Result<(), isize> {
+    let service = Router::new().route(b"/items/{id}", post(1))
+        .with_state(10u32).handler(dispatch);
+    raxum_rokio::serve(listener, service).await
+}
+```
+
+A POST to `/items/3?n=2` with JSON body `{"n":5}` returns 201 and
+`{"n":20}`. The dispatcher reads arguments from left to right, stops at
+the first rejection and converts the handler result through
+`IntoResponse`. Only the final argument can use `FromRequest` to read
+the body. Earlier slots accept `FromRequestParts`, `State` and typed
+`Path`. Borrowed views such as `OriginalUri<'_>` and `Raw<'_>` remain
+valid across an await in the handler.
+
+Use `State<S>` for a copy of the application state. Implement
+`extract::FromRef<S>` for a smaller type to request just that projection.
+Use `core::Option<Json<T>>` to accept a missing JSON content type or
+`Result<Json<T>, JsonRejection>` to handle a rejection yourself.
+`Result<T, T::Rejection>` works with both request extraction traits.
+Direct `Query` and `Form` arguments return detailed rejection responses.
+Capturing their extraction result uses their original `Status` rejection.
+
+Use function identifiers in the table and import functions from other
+modules before referencing them. An unmapped ID returns 500. See the
+[handler tests](integration/handlers.rt) for nested routes, middleware,
+cancellation, custom gates and body limits.
 
 ## Serving requests
 
@@ -286,8 +343,8 @@ Transfer-Encoding, Host, Connection and Trailer are rejected as trailers.
 Additional transfer codings are unsupported. The head, decoded body
 and trailer lines each have a 4,096-byte limit and share 8,192 bytes
 of storage. Responses
-fit 2,048 bytes including headers. Streaming router handlers, TLS, HTTP/2
-and automatic handler argument extraction remain open.
+fit 2,048 bytes including headers. Streaming router handlers, TLS and
+HTTP/2 remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
 `ravel-json`. The [router tests](tests/main.rt) cover path precedence,
@@ -321,6 +378,8 @@ A successful test exits with zero. This build skips proofs. Use trusted
 local fixtures only.
 
 Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
+Use [crates-handlers](crates-handlers) for the typed dispatcher with
+Rokio, Ravel and Ravel JSON.
 Use [crates-http](crates-http) for the HTTP loopback tests and
 [crates-service](crates-service) for the concurrent shutdown test.
 Both need a sibling Rokio checkout with `task::JoinSet`. The service test

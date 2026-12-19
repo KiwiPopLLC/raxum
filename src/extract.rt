@@ -279,6 +279,12 @@ impl Request {
 pub trait FromRequest<'a> {
     type Rejection;
     fn from_request(req: &'a Request) -> Result<Self, Self::Rejection>;
+    fn for_handler(req: &'a Request) -> Result<Self, crate::Response>
+        where Self::Rejection: crate::response::IntoResponse {
+        match Self::from_request(req) {
+            Ok(v) => Ok(v), Err(e) => Err(crate::response::IntoResponse::into_response(e)),
+        }
+    }
 }
 
 pub trait OptionalFromRequest<'a> {
@@ -302,6 +308,12 @@ impl Request {
 pub trait FromRequestParts<'a> {
     type Rejection;
     fn from_request_parts(req: &'a Request) -> Result<Self, Self::Rejection>;
+    fn for_handler(req: &'a Request) -> Result<Self, crate::Response>
+        where Self::Rejection: crate::response::IntoResponse {
+        match Self::from_request_parts(req) {
+            Ok(v) => Ok(v), Err(e) => Err(crate::response::IntoResponse::into_response(e)),
+        }
+    }
 }
 
 impl Request {
@@ -374,3 +386,32 @@ macro_rules! route_path {
 
 route_path!(MatchedPath, matched);
 route_path!(NestedPath, nested);
+
+/// Project a handler's state from the router's shared application state.
+pub trait FromRef<S> { fn from_ref(state: &S) -> Self; }
+
+impl<S: core::Copy> FromRef<S> for S {
+    fn from_ref(state: &S) -> Self { *state }
+}
+
+#[derive(Copy, Drop)]
+pub struct State<S>(pub S);
+
+// Let a handler inspect an extractor's rejection instead of short-circuiting.
+impl<'a, T: FromRequest<'a>> FromRequest<'a> for Result<T, T::Rejection> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> { Ok(T::from_request(req)) }
+}
+
+impl<'a, T: FromRequestParts<'a>> FromRequestParts<'a> for Result<T, T::Rejection> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { Ok(T::from_request_parts(req)) }
+}
+
+impl<S> core::ops::Deref for State<S> {
+    type Target = S;
+    fn deref(&self) -> &S { &self.0 }
+}
+impl<S> core::ops::DerefMut for State<S> {
+    fn deref_mut(&mut self) -> &mut S { &mut self.0 }
+}

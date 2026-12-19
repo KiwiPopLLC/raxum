@@ -30,11 +30,17 @@ impl<T: Deserialize> Query<T> {
 
 impl<'a, T: Deserialize> FromRequestParts<'a> for Query<T> {
     type Rejection = Status;
+    fn for_handler(req: &'a Request) -> Result<Self, Response> {
+        match Self::try_from_uri_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
     fn from_request_parts(req: &'a Request) -> Result<Self, Status> { Query::try_from_uri(req) }
 }
 
 impl<'a, T: Deserialize> FromRequest<'a> for Form<T> {
     type Rejection = Status;
+    fn for_handler(req: &'a Request) -> Result<Self, Response> {
+        match Self::from_request_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
     fn from_request(req: &'a Request) -> Result<Self, Status> {
         match Self::from_request_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
     }
@@ -496,5 +502,15 @@ impl<T: Deserialize> Path<T> {
             Err(Error::Index) => Err(Status::Internal),
             Err(_) => Err(Status::BadRequest),
         }
+    }
+}
+
+// Captures belong to the selected route. Keep the codec out of the router.
+pub struct Captures {}
+impl raxum::handler::PartsOnly for Captures {}
+
+impl<'a, S, T: Deserialize> raxum::handler::FromHandler<'a, S, Captures> for Path<T> {
+    fn from_handler(route: &raxum::routing::MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        match Self::from_matched(route) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
     }
 }

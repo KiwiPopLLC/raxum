@@ -15,6 +15,20 @@ For the common handler workflow, start with [hello](examples/hello/main.rt).
 The optional JSON adapter uses Ravel. The notification example additionally
 requires Rokio Postgres and a trusted disposable database.
 
+## Typed handlers
+
+The [dispatcher](src/handler.rt) follows Axum's
+[argument extraction loop](https://github.com/tokio-rs/axum/blob/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/handler/mod.rs#L221).
+The [handler suite](integration/handlers.rt) covers state projection,
+typed paths and queries, JSON and form bodies, custom rejection,
+optional and captured errors, borrowed arguments, 16 inputs and
+cancellation through async middleware. Across 948 requests to equivalent
+routers, HTTP status and successful response bytes matched Axum.
+The README handler also served 25 live requests on Rokio, alternating
+valid JSON, malformed inputs and successful follow-up requests.
+Compiler checks rejected early and duplicate body readers, an unsupported
+argument and a 17th argument.
+
 ## Query strings and forms
 
 The [typed extractor tests](tests/json.rt) use Ravel sequences for
@@ -54,9 +68,10 @@ See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.
 
 ## Remaining differences
 
-* Routing uses bounded route tables, explicit matches and Rattle service
-  callbacks. Rust's automatic handler argument extraction, general Tower
-  service composition and procedural macros do not carry over directly.
+* Routing uses bounded route tables. Automatic argument extraction uses
+  a dispatcher with explicit IDs and argument counts. Extractors run
+  synchronously on buffered requests. General Tower service composition
+  and Rust procedural macros are unavailable.
 * The Rokio adapter supports HTTP/1.x. HTTP/2 and
   built-in TLS are unavailable. The buffered request path still has a
   4096-byte ceiling even with the extractor limit disabled. Use the

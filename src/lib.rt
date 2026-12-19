@@ -3,6 +3,7 @@ mod extensions;
 pub use extensions::Extension;
 pub mod http;
 pub mod extract;
+pub mod handler;
 pub mod response;
 pub use http::{Request, Status};
 pub use extract::Param;

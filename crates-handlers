@@ -1,0 +1,8 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rokio ../rokio/src/lib.rt core os
+raxum src/lib.rt core
+ravel ../ravel/src/lib.rt core
+ravel_json ../ravel-json/src/lib.rt core ravel
+raxum_json json/lib.rt core raxum ravel ravel_json
+app integration/handlers.rt core rokio raxum ravel raxum_json
