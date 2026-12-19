@@ -126,6 +126,8 @@ async fn clients(port: u16, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let rc = scoped_layers().await;
+    if rc != 0 { return rc; }
     let mut invalid = Router::new().with_state(42u32).handler(handle);
     let mut i = 0usize;
     while i < 9 { invalid = invalid.layer(from_fn(gate)); i += 1; }
@@ -173,4 +175,43 @@ async fn pipeline(port: u16) -> u8 {
     if !expect(&mut stream, expected).await { return 32; }
     let mut byte = [0u8; 1];
     match stream.read(&mut byte).await { Ok(0) => 0, _ => 33 }
+}
+
+fn request<const N: usize>(wire: &[u8; N]) -> Request {
+    let mut req = Request::new();
+    req.push(wire, N);
+    req
+}
+
+fn status(response: Response) -> u16 {
+    (response.bytes[9] - 48) as u16 * 100 + (response.bytes[10] - 48) as u16 * 10
+        + (response.bytes[11] - 48) as u16
+}
+
+fn always(response: Response) -> Response {
+    if response.bytes[9] == 52 { return Response::builder().status(202).body(b"", 0); }
+    response
+}
+
+async fn scoped_layers() -> u8 {
+    let empty = Router::new().with_state(42u32).handler(handle).route_layer(from_fn(gate));
+    match empty.validate() { Err(-22) => {}, _ => return 40 }
+    let routes = Router::new().route(b"/item/{id}", get(1))
+        .nest(b"/sub", Router::new().route(b"/x", get(1)).fallback(1));
+    let app = routes.with_state(42u32).handler(handle).route_layer(from_fn(gate));
+    if status(app.call(request(b"GET /item/1 HTTP/1.1\r\n\r\n")).await) != 403 { return 41; }
+    if status(app.call(request(b"POST /item/1 HTTP/1.1\r\n\r\n")).await) != 403 { return 42; }
+    if status(app.call(request(b"GET /sub/x HTTP/1.1\r\n\r\n")).await) != 403 { return 43; }
+    if status(app.call(request(b"GET /sub/y HTTP/1.1\r\n\r\n")).await) != 403 { return 44; }
+    if status(app.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 404 { return 45; }
+    if status(app.call(request(b"POST /item/1 HTTP/1.1\r\nX-Mode: open\r\n\r\n")).await) != 405 { return 46; }
+    if status(app.call(request(b"GET /item/1 HTTP/1.1\r\nX-Mode: open\r\n\r\n")).await) != 200 { return 47; }
+    let mapped = app.copy().route_layer(map_response(always));
+    if status(mapped.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 404 { return 48; }
+    if status(mapped.call(request(b"GET /item/1 HTTP/1.1\r\n\r\n")).await) != 202 { return 49; }
+    let all = mapped.layer(map_response(always));
+    if status(all.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 202 { return 50; }
+    let fallback = routes.fallback(1).with_state(42u32).handler(handle).route_layer(from_fn(gate));
+    if status(fallback.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 403 { return 51; }
+    0
 }

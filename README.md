@@ -246,3 +246,14 @@ returns `Ok(None)` even with a body. A present, non-JSON media type
 returns 415. JSON syntax errors return 400 and schema errors return 422.
 `Json<T>` supports immutable and mutable dereferencing. See the
 [JSON fixtures](tests/json.rt) and [raw extractors](tests/main.rt).
+
+### Middleware on matched paths
+
+Apply `service.route_layer(middleware::from_fn(gate))` after building
+the service. This scopes the guard to matched paths, including method
+mismatches and explicit fallbacks. A default 404 bypasses both guards
+and response maps added with `route_layer`. Ordinary `layer` still runs
+on all requests. Scoped and ordinary layers share the eight-layer limit
+and run in the same order. A scoped layer on a service without routes
+or an explicit fallback fails validation with -22. See the
+[service tests](integration/service.rt).

@@ -262,6 +262,23 @@ impl Router {
 
     pub fn has_routes(&self) -> bool { self.len != 0 }
 
+    pub(crate) fn has_endpoint(&self) -> bool {
+        self.has_routes() || self.fallback.methods.mask != 0
+    }
+
+    // Middleware sees path matches before method selection. An explicit
+    // fallback is an endpoint, while the default 404 is outside route layers.
+    pub(crate) fn matches_path(&self, req: &Request) -> bool {
+        if !req.complete || self.failed { return false; }
+        if self.fallback.methods.mask != 0 { return true; }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.routes[i].score(req) > 0 { return true; }
+            i += 1;
+        }
+        false
+    }
+
     pub fn validate(&self) -> Result<(), RouteError> {
         if self.failed { Err(self.error) } else { Ok(()) }
     }

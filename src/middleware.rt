@@ -7,15 +7,16 @@ fn identity(response: Response) -> Response { response }
 
 #[derive(Copy, Drop)]
 pub struct Layer {
+    routed: bool,
     before: fn(&Request) -> Result<(), Response>,
     after: fn(Response) -> Response,
 }
 
 pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
-    Layer { before: check, after: identity }
+    Layer { routed: false, before: check, after: identity }
 }
 pub fn map_response(map: fn(Response) -> Response) -> Layer {
-    Layer { before: pass, after: map }
+    Layer { routed: false, before: pass, after: map }
 }
 
 #[derive(Copy, Drop)]
@@ -31,7 +32,7 @@ impl<S> WithState<S> {
     pub fn handler<F>(self, call: fn(Router, Request, S) -> F) -> Service<S, F> {
         Service {
             router: self.router, state: self.state, call,
-            layers: [Layer { before: pass, after: identity }; 8], len: 0,
+            layers: [Layer { routed: false, before: pass, after: identity }; 8], len: 0,
         }
     }
 }
@@ -48,8 +49,20 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
         self
     }
 
+    pub fn route_layer(self, mut layer: Layer) -> Self {
+        layer.routed = true;
+        self.layer(layer)
+    }
+
     pub fn validate(&self) -> Result<(), isize> {
         if self.len > 8 { return Err(-28); }
+        if !self.router.has_endpoint() {
+            let mut i = 0usize;
+            while i < self.len {
+                if self.layers[i].routed { return Err(-22); }
+                i += 1;
+            }
+        }
         match self.router.validate() { Ok(()) => Ok(()), Err(_) => Err(-22) }
     }
 
@@ -59,11 +72,13 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
     }
 
     // Last added is outermost. A rejected request bypasses all inner layers.
-    fn finish(&self, mut response: Response, start: usize, method: u8) -> Response {
+    fn finish(&self, mut response: Response, start: usize, method: u8, matched: bool) -> Response {
         let mut i = start;
         while i < self.len {
-            let map = self.layers[i].after;
-            response = map(response);
+            if !self.layers[i].routed || matched {
+                let map = self.layers[i].after;
+                response = map(response);
+            }
             i += 1;
         }
         response.for_method(method)
@@ -73,14 +88,23 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
         if let Err(_) = self.validate() { return Response::error(Status::Internal); }
         let method = request.method();
         let mut i = self.len;
+        let mut matched = false;
+        let mut checked = false;
         while i > 0 {
             i -= 1;
+            if self.layers[i].routed {
+                if !checked {
+                    matched = self.router.matches_path(&request);
+                    checked = true;
+                }
+                if !matched { continue; }
+            }
             let check = self.layers[i].before;
-            if let Err(response) = check(&request) { return self.finish(response, i + 1, method); }
+            if let Err(response) = check(&request) { return self.finish(response, i + 1, method, matched); }
         }
         let handler = self.call;
         let response = handler(self.router, request, self.state).await;
-        self.finish(response, 0, method)
+        self.finish(response, 0, method, matched)
     }
 }
 
