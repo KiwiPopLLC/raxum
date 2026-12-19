@@ -168,6 +168,9 @@ Extraction uses 256 document entries and 4,096 bytes of string storage.
 Exhausting the parser document yields 413. Use `Json::from_bytes` with
 your own document to set those limits when decoding an already framed body.
 Encoding or response overflow yields 500.
+The [JSON tests](tests/json.rt) use Ravel's `rename_all_fields` for nested
+tagged commands. A missing required `userId` or an integer outside the
+declared range returns 422. A missing optional `isAdmin` encodes as null.
 
 ## Limits and tests
 
