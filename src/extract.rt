@@ -342,3 +342,6 @@ impl<'a> FromRequest<'a> for RawForm<'a> {
 
 pub mod multipart;
 pub use multipart::Multipart;
+
+pub mod ws;
+pub use ws::WebSocketUpgrade;

@@ -1,0 +1,41 @@
+//! Dedicated loopback echo service. Control frames are handled by recv.
+use raxum_rokio::ws::{receive, Message};
+use rokio::net::{TcpListener, TcpStream};
+use rokio::time::timeout;
+use core::Option::Some;
+
+pub async fn connection(stream: TcpStream) {
+    let pending = match receive(stream).await { Ok(u) => u, Err(_) => return };
+    let mut socket = match pending.protocol(b"chat").protocol(b"other").on_upgrade().await {
+        Ok(ws) => ws, Err(_) => return,
+    };
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Text(p))) => if let Err(_) = socket.send(Message::Text(p)).await { return; },
+            Some(Ok(Message::Binary(p))) => if let Err(_) = socket.send(Message::Binary(p)).await { return; },
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+            _ => return,
+        }
+    }
+}
+
+async fn serve(listener: TcpListener) -> u8 {
+    loop {
+        let stream = match listener.accept().await { Ok(s) => s, Err(_) => return 4 };
+        timeout(10000, connection(stream)).await;
+    }
+}
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 1 };
+    match listener.local_addr() {
+        Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    match rokio::block_on(serve(listener)) { Ok(n) => n, _ => 5 }
+}

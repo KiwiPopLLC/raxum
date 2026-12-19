@@ -258,3 +258,4 @@ pub mod sse;
 
 pub mod body;
 mod framing;
+pub mod ws;

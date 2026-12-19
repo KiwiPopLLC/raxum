@@ -1,3 +1,4 @@
+mod ws;
 //! Native loopback checks against the public hello application.
 mod events;
 use rokio::net::{TcpListener, TcpStream};
@@ -50,6 +51,7 @@ async fn exchange<const N: usize, const M: usize>(
 }
 
 async fn checks(port: u16) -> u8 {
+    let sockets = ws::run().await; if sockets != 0 { return sockets; }
     let rc = events::run().await; if rc != 0 { return rc; }
     let mut idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 1 };
     if let Err(_) = idle.write_all(b"GET /hello/Ki", 13).await { return 2; }

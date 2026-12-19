@@ -42,9 +42,9 @@ impl Response {
         }
     }
 
-    fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
+    pub(crate) fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
 
-    fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
+    pub(crate) fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
         if count > N || count > 2048 - self.len { return false; }
         let mut i = 0usize;
         while i < count {
@@ -55,7 +55,7 @@ impl Response {
         true
     }
 
-    fn literal<const N: usize>(&mut self, data: &[u8; N]) { self.append(data, N); }
+    pub(crate) fn literal<const N: usize>(&mut self, data: &[u8; N]) { self.append(data, N); }
 
     fn decimal(&mut self, n: usize) {
         if n >= 10 { self.decimal(n / 10); }

@@ -15,15 +15,30 @@ For the common handler workflow, start with [hello](examples/hello/main.rt).
 The optional JSON adapter uses Ravel. The notification example additionally
 requires Rokio Postgres and a trusted disposable database.
 
+## WebSocket checks
+
+Compared with [Axum ws](https://github.com/tokio-rs/axum/blob/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/extract/ws.rs)
+using a loopback echo handler with the same limits. Both servers handled
+256 upgrades with binary frames, interleaved ping, fragmented UTF-8 and
+close. Both rejected five invalid upgrades and twelve invalid messages.
+See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.rt).
+
 ## Remaining differences
 
 * Routing uses bounded route tables, explicit matches and Rattle service
   callbacks. Rust's automatic handler argument extraction, general Tower
   service composition and procedural macros do not carry over directly.
-* The Rokio adapter supports HTTP/1.x. HTTP/2, WebSocket upgrades and
+* The Rokio adapter supports HTTP/1.x. HTTP/2 and
   built-in TLS are unavailable. The buffered request path still has a
   4096-byte ceiling even with the extractor limit disabled. Use the
   streaming API for larger transfers.
+* WebSockets use a dedicated HTTP/1.1 stream. The caller awaits the
+  upgrade directly. Router callbacks, extensions, split sinks and write
+  buffer tuning are unavailable. Protocol offers fit 128 bytes. Frames
+  and messages fit 4096 bytes. Close uses a raw validated payload.
+  The handshake requires a canonical 16-byte nonce in base64 and rejects
+  duplicate keys, versions and upgrade headers. Axum accepts arbitrary
+  key bytes. Framing failures terminate the stream without a close reply.
 * JSON rejections expose a status and reusable body text. Codec messages
   can differ from Axum's Serde paths and line numbers. Typed form and
   query extraction are limited to the documented flat data shapes.

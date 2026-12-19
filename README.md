@@ -277,8 +277,8 @@ Transfer-Encoding, Host, Connection and Trailer are rejected as trailers.
 Additional transfer codings are unsupported. The head, decoded body
 and trailer lines each have a 4,096-byte limit and share 8,192 bytes
 of storage. Responses
-fit 2,048 bytes including headers. Streaming router handlers, TLS, HTTP/2,
-WebSockets, async middleware and automatic handler argument extraction remain open.
+fit 2,048 bytes including headers. Streaming router handlers, TLS, HTTP/2
+and automatic handler argument extraction remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
 `ravel-json`. The [router tests](tests/main.rt) cover path precedence,
@@ -465,6 +465,37 @@ The [nested JSON command tests](tests/json.rt) exercise two internal
 tags in one object. Syntax errors return 400, an unexpected field in a
 strict payload returns 422 and an unsupported scalar payload during
 response serialization returns 500.
+
+### WebSockets
+
+Build [the loopback echo server](examples/ws/main.rt) with
+`manifest=crates-ws`. Connect to the printed port with a WebSocket client.
+It accepts one connection at a time with a ten-second session timeout.
+
+* Pass an owned Rokio stream directly to `raxum_rokio::ws::receive`.
+  This preserves frames read with the HTTP headers. Check `request()` for
+  the correct path, origin and application credentials before upgrading.
+  Use `reject(&response).await` to refuse a session.
+* Call `protocol(b"chat").protocol(b"other")` in server preference order
+  or use `protocols` for an array of equal-length names. Inspect
+  `selected_protocol()` before calling `on_upgrade().await` for the socket.
+* `recv().await` yields optional results. It joins fragments, validates text,
+  replies to ping and echoes a peer close before yielding those messages.
+  Close payloads include the two-byte network-order status if present.
+  After sending a close, keep receiving until the peer closes.
+* `send(message).await` validates the payload and flushes one frame.
+  Canceling a pending read preserves the decoder. Canceling a write,
+  including an automatic reply, makes the socket terminal. Drop it to
+  release the transport. Dropping a pending upgrade closes its stream.
+* Both inbound limits default to 4096 bytes. `max_frame_size` and
+  `max_message_size` can lower them. Control frames hold up to 125 bytes.
+  Client masking is required unless `accept_unmasked_frames(true)` is set.
+  Keep the default for RFC 6455 clients.
+
+The independent `extract::ws` module exposes `WebSocketUpgrade` through
+`FromRequestParts`, its handshake `response()`, the bytewise `Decoder`
+and `Message::encode`. The RFC challenge response authenticates neither
+the client nor the server.
 
 ### Server-sent events
 

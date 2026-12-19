@@ -1,0 +1,131 @@
+//! Dedicated HTTP/1.1 WebSocket connections. Retain read-ahead across upgrade.
+use super::{Pending, read_next};
+use raxum::{Request, Status, Response, Param};
+use raxum::extract::{FromRequestParts, WebSocketUpgrade};
+use raxum::extract::ws::Decoder;
+pub use raxum::extract::ws::{Message, Error, Payload};
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct Upgrade<I> { io: I, input: Pending, req: Request, upgrade: WebSocketUpgrade }
+
+#[derive(Drop)]
+pub struct WebSocket<I> {
+    io: I,
+    input: Pending,
+    upgrade: WebSocketUpgrade,
+    decoder: Decoder,
+    sent_close: bool,
+    done: bool,
+}
+
+async fn respond<I: AsyncWrite>(io: &mut I, response: &Response) -> Result<(), isize> {
+    if let Err(e) = io.write_all(&response.bytes, response.len).await { return Err(e); }
+    io.flush().await
+}
+
+/// Receive one request, replying with an HTTP error for an invalid upgrade.
+pub async fn receive<I: AsyncRead + AsyncWrite + Drop>(mut io: I) -> Result<Upgrade<I>, Status> {
+    let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
+    let req = match read_next(&mut io, &mut input).await {
+        Ok(r) => r,
+        Err(e) => {
+            respond(&mut io, &Response::error(Status::BadRequest)).await;
+            return Err(e);
+        }
+    };
+    let upgrade = match WebSocketUpgrade::from_request_parts(&req) {
+        Ok(u) => u,
+        Err(e) => {
+            let status = if e.as_u16() == 405 { Status::MethodNotAllowed }
+                else if e.as_u16() == 431 { Status::TooLarge } else { Status::BadRequest };
+            respond(&mut io, &Response::error(status)).await;
+            return Err(e);
+        }
+    };
+    Ok(Upgrade { io, input, req, upgrade })
+}
+
+impl<I: AsyncRead + AsyncWrite + Drop> Upgrade<I> {
+    pub fn max_frame_size(mut self, max: usize) -> Self {
+        self.upgrade = self.upgrade.max_frame_size(max);
+        self
+    }
+    pub fn max_message_size(mut self, max: usize) -> Self {
+        self.upgrade = self.upgrade.max_message_size(max);
+        self
+    }
+    pub fn accept_unmasked_frames(mut self, accept: bool) -> Self {
+        self.upgrade = self.upgrade.accept_unmasked_frames(accept);
+        self
+    }
+    pub fn protocols<const N: usize, const M: usize>(mut self, names: &[[u8; N]; M]) -> Self {
+        self.upgrade = self.upgrade.protocols(names);
+        self
+    }
+    pub fn request(&self) -> &Request { &self.req }
+    pub fn protocol<const N: usize>(mut self, name: &[u8; N]) -> Self {
+        self.upgrade = self.upgrade.protocol(name);
+        self
+    }
+    pub fn selected_protocol(&self) -> core::Option<&Param> { self.upgrade.selected_protocol() }
+    pub async fn reject(mut self, response: &Response) -> Result<(), isize> {
+        respond(&mut self.io, response).await
+    }
+    pub async fn on_upgrade(mut self) -> Result<WebSocket<I>, isize> {
+        if let Err(e) = respond(&mut self.io, &self.upgrade.response()).await { return Err(e); }
+        let decoder = self.upgrade.decoder();
+        Ok(WebSocket { io: self.io, input: self.input, upgrade: self.upgrade, decoder,
+            sent_close: false, done: false })
+    }
+}
+
+impl<I: AsyncRead + AsyncWrite + Drop> WebSocket<I> {
+    pub fn protocol(&self) -> core::Option<&Param> { self.upgrade.selected_protocol() }
+
+    /// Cancellation during a write or flush leaves the socket terminal.
+    pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
+        if self.done || self.sent_close { return Err(Error::Closed); }
+        let wire = match msg.encode() { Ok(w) => w, Err(e) => return Err(e) };
+        self.done = true;
+        if let Err(e) = self.io.write_all(&wire.bytes, wire.len).await { return Err(Error::Io(e)); }
+        if let Err(e) = self.io.flush().await { return Err(Error::Io(e)); }
+        self.sent_close = msg.is_close();
+        self.done = false;
+        Ok(())
+    }
+
+    /// Preserve partial input on cancellation while reading. Automatic
+    /// replies follow the same cancellation rules as explicit writes.
+    pub async fn recv(&mut self) -> core::Option<Result<Message, Error>> {
+        if self.done { return None; }
+        loop {
+            if self.input.start == self.input.end {
+                let n = match self.io.read(&mut self.input.bytes).await {
+                    Ok(0) => { self.done = true; return Some(Err(Error::Incomplete)); }
+                    Err(e) => { self.done = true; return Some(Err(Error::Io(e))); }
+                    Ok(n) => n,
+                };
+                self.input.start = 0;
+                self.input.end = n;
+            }
+            let byte = self.input.bytes[self.input.start];
+            self.input.start += 1;
+            let msg = match self.decoder.push(byte) {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => { self.done = true; return Some(Err(e)); }
+            };
+            if !self.sent_close {
+                match &msg {
+                    Message::Ping(p) => if let Err(e) = self.send(Message::Pong(*p)).await { return Some(Err(e)); },
+                    Message::Close(p) => if let Err(e) = self.send(Message::Close(*p)).await { return Some(Err(e)); },
+                    _ => {}
+                }
+            }
+            if msg.is_close() { self.done = true; }
+            return Some(Ok(msg));
+        }
+    }
+}

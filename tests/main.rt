@@ -1,3 +1,4 @@
+mod ws;
 mod stream;
 mod partial;
 mod multipart;
@@ -25,6 +26,7 @@ fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
 }
 
 fn main() -> u8 {
+    let ws_code = ws::run(); if ws_code != 0 { return ws_code; }
     let code = partial::run(); if code != 0 { return code; }
     let streaming = stream::run(); if streaming != 0 { return streaming; }
     let upload = multipart::run(); if upload != 0 { return upload; }
