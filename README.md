@@ -408,3 +408,11 @@ Build [the loopback example](examples/events/main.rt) with
 [crates-events](crates-events). It prints the port and streams 300 JSON
 events per GET, pausing after three to demonstrate keep-alive comments.
 The example handles one connection at a time with a ten-second deadline.
+
+The optional [notification test](integration/notifications.rt) also
+needs a sibling `rokio-postgres` checkout. Build with
+[crates-notifications](crates-notifications) and pass the port of a
+disposable trusted loopback cluster on stdin. Empty input skips live
+I/O. Two clients exchange three notifications. The test checks typed
+JSON decoding, rejection of malformed payloads, subsequent recovery,
+one-slot channel backpressure, the HTTP body and database reuse.
