@@ -1,0 +1,48 @@
+use raxum::http::BodyDecoder;
+use core::Option::{Some, None};
+
+fn split<const N: usize>(wire: &[u8; N], chunked: bool, step: usize) -> u8 {
+    let mut decoder = BodyDecoder::new(6);
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    let mut headers = false;
+    while pos < N && !decoder.is_end_stream() {
+        let end = if step > N - pos { N } else { pos + step };
+        let next = match decoder.push_from(wire, pos, end) { Ok(i) => i, _ => return 1 };
+        if next <= pos || next > end { return 2; }
+        pos = next;
+        if decoder.head_ready() && !headers {
+            if wire[pos - 1] != 10 { return 3; }
+            let req = match decoder.parts() { Ok(req) => req, _ => return 4 };
+            match req.header(b"x-mode") { Ok(v) => if !v.is(b"header") { return 5; }, _ => return 6 }
+            if let Some(_) = decoder.data() { return 7; }
+            headers = true;
+        }
+        if let Some(data) = decoder.data() {
+            let mut i = 0usize;
+            while i < data.len {
+                if n >= 6 || data.bytes[i] != b"a\x00\xffbcd"[n] { return 8; }
+                n += 1;
+                i += 1;
+            }
+        }
+    }
+    if n != 6 || pos + 4 != N || !decoder.keep_alive() { return 9; }
+    match decoder.data() { None => {}, _ => return 10 }
+    if chunked {
+        match decoder.trailer(b"x-mode") { Ok(v) => if !v.is(b"trailer") { return 11; }, _ => return 12 }
+    }
+    0
+}
+
+pub fn run() -> u8 {
+    let mut step = 1usize;
+    while step <= 160 {
+        let rc = split(b"POST / HTTP/1.1\r\nContent-Length: 6\r\nX-Mode: header\r\n\r\na\x00\xffbcdGET ", false, step);
+        if rc != 0 { return rc; }
+        let rc = split(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Mode: header\r\n\r\n2;x=y\r\na\x00\r\n4\r\n\xffbcd\r\n0\r\nX-Mode: trailer\r\n\r\nGET ", true, step);
+        if rc != 0 { return rc + 12; }
+        step += 1;
+    }
+    0
+}

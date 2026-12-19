@@ -1,0 +1,160 @@
+//! An owned continuation can outlive the service that created it.
+//! Mapped frames have one owner and never move after the first poll.
+use super::{Layer, Service, LayerState};
+use crate::response::IntoResponse;
+use crate::{Router, Request, Response, Status};
+use core::{Copy, mem, Wait};
+use core::any::{Any, TypeId};
+
+struct Allocation {
+    ptr: *mut u8,
+    bytes: usize,
+    destroy: fn(*mut u8),
+}
+
+fn destroy<T: Drop>(p: *mut u8) {
+    // Only allocate::<T> installs this callback. The allocation is still live.
+    unsafe { mem::drop_in_place(p as *mut T); }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        (self.destroy)(self.ptr);
+        unsafe { mem::unmap_pages(self.ptr, self.bytes); }
+    }
+}
+
+fn allocate<T: Drop + 'static>(value: T) -> Result<Allocation, isize> {
+    let size = mem::size_of::<T>();
+    if size > 18446744073709547520 || mem::align_of::<T>() > 4096 { return Err(-75); }
+    let bytes = if size == 0 { 4096usize } else { ((size + 4095) / 4096) * 4096 };
+    let ptr = unsafe { mem::map_pages(bytes) };
+    if mem::addr(ptr) == 0 { return Err(-12); }
+    // This new aligned mapping has room for the entire owned value.
+    unsafe { mem::store(ptr as *mut T, value); }
+    Ok(Allocation { ptr, bytes, destroy: destroy::<T> })
+}
+
+#[derive(Drop)]
+pub struct ResponseFuture {
+    frame: Result<Allocation, isize>,
+    step: fn(*mut u8, &mut Wait) -> Poll<Response>,
+}
+
+fn step<F: Future + Drop>(ptr: *mut u8, wait: &mut Wait) -> Poll<Response>
+    where F::Output: IntoResponse {
+    // Only ResponseFuture::new::<F> installs this callback. The exclusive
+    // poll borrow ends before the frame is dropped in place on cancellation.
+    let f = unsafe { mem::pin_unchecked(&mut *(ptr as *mut F)) };
+    match F::poll(f, &mut Context(wait)) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(value) => Poll::Ready(value.into_response()),
+    }
+}
+
+impl ResponseFuture {
+    pub fn new<F: Future + Drop + 'static>(future: F) -> Self where F::Output: IntoResponse {
+        ResponseFuture { frame: allocate(future), step: step::<F> }
+    }
+}
+
+impl Future for ResponseFuture {
+    type Output = Response;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Response> {
+        let result = match &mut self.frame {
+            Ok(frame) => (self.step)(frame.ptr, &mut *cx.0),
+            Err(_) => Poll::Ready(Response::error(Status::Internal)),
+        };
+        match result {
+            Poll::Ready(response) => {
+                self.frame = Err(-22);
+                Poll::Ready(response)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn finish(pin self) {}
+}
+
+// The first field of this C layout is always the state, so typed
+// middleware can borrow it after checking the compiler type identity.
+#[repr(C)]
+struct Target<S, F> { state: S, router: Router, handler: fn(Router, Request, S) -> F }
+impl<S: Drop, F> Drop for Target<S, F> { fn drop(&mut self) {} }
+
+fn call<S: Copy, F: Future<Output = Response> + Drop + 'static>(
+    ptr: *mut u8, mut request: Request,
+) -> ResponseFuture {
+    // The callback and Target<S, F> are installed together. Pass only
+    // owned copies into the future, never a borrow of the target.
+    let target = unsafe { &*(ptr as *const Target<S, F>) };
+    if let core::Option::Some(response) = target.router.direct_response(&mut request) {
+        return ResponseFuture::new(ready(response));
+    }
+    ResponseFuture::new((target.handler)(target.router, request, target.state))
+}
+
+async fn ready(response: Response) -> Response { response }
+
+#[derive(Drop)]
+pub struct Next {
+    target: Allocation,
+    state_id: fn() -> TypeId,
+    handler: fn(*mut u8, Request) -> ResponseFuture,
+    state: LayerState,
+    layers: [Layer; 8],
+    len: usize,
+    matched: bool,
+}
+
+impl Next {
+    pub(super) fn new<S: Any + Copy + Drop, F: Future<Output = Response> + Drop + 'static>(
+        service: &Service<S, F>, len: usize, matched: bool,
+    ) -> Result<Self, isize> {
+        let target = match allocate(Target { state: service.state, router: service.router, handler: service.call }) {
+            Ok(v) => v, Err(e) => return Err(e),
+        };
+        Ok(Next {
+            target, state_id: TypeId::of::<S>, handler: call::<S, F>,
+            state: service.layers[len].state, layers: service.layers, len, matched,
+        })
+    }
+
+    pub fn state<S: Any>(&self) -> Result<&S, Status> {
+        if let LayerState::Static(ptr, id) = self.state {
+            if !id().is::<S>() { return Err(Status::Internal); }
+            // from_fn_with_state pairs a static reference with its exact type.
+            return Ok(unsafe { &*(ptr as *const S) });
+        }
+        if !(self.state_id)().is::<S>() { return Err(Status::Internal); }
+        // Target is repr(C), state is first and has exactly type S.
+        Ok(unsafe { &*(self.target.ptr as *const S) })
+    }
+
+    pub fn run(self, request: Request) -> ResponseFuture {
+        ResponseFuture::new(self.dispatch(request))
+    }
+
+    async fn dispatch(mut self, request: Request) -> Response {
+        let matched = self.matched;
+        let layers = self.layers;
+        let end = self.len;
+        let mut i = end;
+        while i > 0 {
+            i -= 1;
+            let layer = layers[i];
+            if layer.routed && !matched { continue; }
+            if let Err(response) = (layer.before)(&request) {
+                return super::finish(&layers, response, i + 1, end, matched);
+            }
+            if let super::Around::Async(around) = layer.around {
+                self.len = i;
+                self.state = layer.state;
+                let response = around(request, self).await;
+                return super::finish(&layers, response, i + 1, end, matched);
+            }
+        }
+        let response = (self.handler)(self.target.ptr, request).await;
+        super::finish(&layers, response, 0, end, matched)
+    }
+}

@@ -1,0 +1,185 @@
+//! Keep the structured cause and location. Never echo submitted values.
+use crate::RejectionText;
+use ravel::{Error, Text};
+use raxum::{Status, Response, response::IntoResponse};
+use core::Option::{Some, None};
+
+#[derive(Copy, Drop)]
+pub enum FormReason {
+    Other, EmptyInteger, InvalidDigit, Overflow, Underflow,
+    EmptyFloat, InvalidFloat, Boolean, Character,
+}
+
+#[derive(Drop)]
+pub struct FormError {
+    pub source: Error,
+    pub field: core::Option<Text>,
+    pub index: core::Option<usize>,
+    pub reason: FormReason,
+}
+
+// One stack-local cursor per synchronous decode. Every access copies a
+// value, with no reference into the cell held across deserializer calls.
+#[derive(Drop)]
+pub(crate) struct Cursor {
+    field: core::UnsafeCell<core::Option<Text>>,
+    index: core::UnsafeCell<core::Option<usize>>,
+    reason: core::UnsafeCell<FormReason>,
+    path: core::UnsafeCell<crate::path_error::Hint>,
+}
+
+impl Cursor {
+    pub(crate) fn new() -> Self {
+        Cursor { path: core::UnsafeCell::new(crate::path_error::Hint::Unknown),
+            field: core::UnsafeCell::new(None), index: core::UnsafeCell::new(None),
+            reason: core::UnsafeCell::new(FormReason::Other) }
+    }
+    pub(crate) fn path(&self, hint: crate::path_error::Hint) { unsafe { *self.path.get() = hint; } }
+    pub(crate) fn hint(&self) -> crate::path_error::Hint { unsafe { *self.path.get() } }
+    pub(crate) fn key<const N: usize>(&self, bytes: &[u8; N], len: usize) {
+        let key = match Text::from_bytes(bytes, len) { Ok(t) => Some(t), Err(_) => None };
+        unsafe { *self.field.get() = key; *self.index.get() = None; }
+        self.reason(FormReason::Other);
+    }
+    pub(crate) fn unkeyed(&self) {
+        unsafe { *self.field.get() = None; *self.index.get() = None; }
+        self.path(crate::path_error::Hint::Unknown);
+    }
+    pub(crate) fn element(&self, i: usize) {
+        unsafe { *self.index.get() = Some(i); }
+        self.reason(FormReason::Other);
+    }
+    pub(crate) fn reason(&self, why: FormReason) { unsafe { *self.reason.get() = why; } }
+    pub(crate) fn failure(&self, source: Error) -> FormError {
+        let field = match unsafe { &*self.field.get() } { Some(t) => Some(*t), None => None };
+        let index = match unsafe { &*self.index.get() } { Some(i) => Some(*i), None => None };
+        let reason = match &source {
+            Error::Number | Error::TypeMismatch => unsafe { *self.reason.get() },
+            _ => FormReason::Other,
+        };
+        FormError { source, field, index, reason }
+    }
+}
+
+#[derive(Drop)]
+pub enum QueryRejection {
+    FailedToDeserializeQueryString(FormError),
+    BytesRejection(Status),
+}
+
+#[derive(Drop)]
+pub enum FormRejection {
+    FailedToDeserializeForm(FormError),
+    FailedToDeserializeFormBody(FormError),
+    InvalidFormContentType,
+    BytesRejection(Status),
+}
+
+impl FormError {
+    // Reserve space for the longest reason. Print complete ordinary
+    // identifiers only, even if a caller uses a user-supplied map key.
+    fn name(&self, out: &mut RejectionText, quoted: bool) -> bool {
+        let key = match &self.field { Some(v) => v, None => return false };
+        if key.len() == 0 || key.len() > 36 { return false; }
+        let mut i = 0usize;
+        while i < key.len() {
+            let b = key.bytes()[i];
+            if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57
+                || b == 45 || b == 95 || b == 46) { return false; }
+            i += 1;
+        }
+        if quoted { out.push(b" `"); }
+        i = 0;
+        while i < key.len() { out.push(&[key.bytes()[i]]); i += 1; }
+        if quoted { out.push(b"`"); }
+        true
+    }
+
+    fn describe(&self, out: &mut RejectionText) {
+        if let Error::MissingKey = &self.source {
+            out.push(b"missing field");
+            self.name(out, true);
+            return;
+        }
+        let mut path = self.name(out, false);
+        if let Some(i) = self.index {
+            out.push(b"["); out.decimal(i); out.push(b"]");
+            path = true;
+        }
+        if path { out.push(b": "); }
+        match &self.source {
+            Error::DuplicateKey => out.push(b"unsupported value"),
+            Error::Capacity => out.push(b"form capacity exceeded"),
+            Error::UnknownField(_) => out.push(b"unknown field"),
+            Error::UnknownVariant => out.push(b"unknown variant"),
+            _ => match self.reason {
+                FormReason::InvalidDigit => out.push(b"invalid digit found in string"),
+                FormReason::EmptyInteger => out.push(b"cannot parse integer from empty string"),
+                FormReason::Overflow => out.push(b"number too large to fit in target type"),
+                FormReason::Underflow => out.push(b"number too small to fit in target type"),
+                FormReason::InvalidFloat => out.push(b"invalid float literal"),
+                FormReason::EmptyFloat => out.push(b"cannot parse float from empty string"),
+                FormReason::Boolean => out.push(b"expected \"true\", \"on\" or \"false\""),
+                FormReason::Character => out.push(b"expected a character"),
+                FormReason::Other => out.push(b"unsupported value"),
+            },
+        }
+    }
+}
+
+impl QueryRejection {
+    pub fn status(&self) -> Status {
+        match self { QueryRejection::BytesRejection(Status::TooLarge) => Status::TooLarge, _ => Status::BadRequest }
+    }
+    pub fn body_text(&self) -> RejectionText {
+        let mut out = RejectionText::new();
+        match self {
+            QueryRejection::FailedToDeserializeQueryString(e) => {
+                out.push(b"Failed to deserialize query string: ");
+                e.describe(&mut out);
+            }
+            QueryRejection::BytesRejection(_) => out.push(b"Failed to read query string"),
+        }
+        out
+    }
+}
+
+impl FormRejection {
+    pub fn status(&self) -> Status {
+        match self {
+            FormRejection::FailedToDeserializeFormBody(_) => Status::UnprocessableEntity,
+            FormRejection::InvalidFormContentType => Status::UnsupportedMediaType,
+            FormRejection::BytesRejection(Status::PayloadTooLarge) => Status::PayloadTooLarge,
+            FormRejection::BytesRejection(Status::TooLarge) => Status::TooLarge,
+            _ => Status::BadRequest,
+        }
+    }
+    pub fn body_text(&self) -> RejectionText {
+        let mut out = RejectionText::new();
+        match self {
+            FormRejection::FailedToDeserializeForm(e) => {
+                out.push(b"Failed to deserialize form: ");
+                e.describe(&mut out);
+            }
+            FormRejection::FailedToDeserializeFormBody(e) => {
+                out.push(b"Failed to deserialize form body: ");
+                e.describe(&mut out);
+            }
+            FormRejection::InvalidFormContentType =>
+                out.push(b"Form requests must have `Content-Type: application/x-www-form-urlencoded`"),
+            FormRejection::BytesRejection(Status::PayloadTooLarge) =>
+                out.push(b"Failed to buffer the request body: length limit exceeded"),
+            FormRejection::BytesRejection(Status::TooLarge) => out.push(b"Request header fields too large"),
+            FormRejection::BytesRejection(_) => out.push(b"Failed to buffer the request body"),
+        }
+        out
+    }
+}
+
+impl IntoResponse for QueryRejection {
+    fn into_response(self) -> Response { (self.status().as_u16(), self.body_text()).into_response() }
+}
+
+impl IntoResponse for FormRejection {
+    fn into_response(self) -> Response { (self.status().as_u16(), self.body_text()).into_response() }
+}

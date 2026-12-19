@@ -1,0 +1,124 @@
+//! Typed argument extraction for async functions with distinct future types.
+use crate::Response;
+use crate::extract::{FromRequest, FromRequestParts, FromRef, State};
+use crate::response::IntoResponse;
+use crate::routing::MatchedPath;
+
+// The marker distinguishes request parts, matched captures and state
+// without requiring the core router to depend on a serialization crate.
+pub struct Parts {}
+pub struct AppState {}
+pub struct Body {}
+
+/// Marker for argument kinds allowed before the final body extractor.
+pub trait PartsOnly {}
+impl PartsOnly for Parts {}
+impl PartsOnly for AppState {}
+
+pub trait FromHandler<'a, S, M> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response>;
+}
+
+/// Extractors that need the router's selected pattern and captures.
+pub trait FromMatchedParts<'a> {
+    type Rejection: IntoResponse;
+    fn from_matched_parts(route: &MatchedPath<'a>) -> Result<Self, Self::Rejection>;
+}
+
+pub struct Captures {}
+pub struct CaptureResult {}
+impl PartsOnly for Captures {}
+impl PartsOnly for CaptureResult {}
+
+impl<'a, S, T: FromMatchedParts<'a>> FromHandler<'a, S, Captures> for T {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        match T::from_matched_parts(route) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
+}
+
+impl<'a, S, T: FromMatchedParts<'a>> FromHandler<'a, S, CaptureResult> for Result<T, T::Rejection> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        Ok(T::from_matched_parts(route))
+    }
+}
+
+pub struct OptionalParts {}
+impl PartsOnly for OptionalParts {}
+
+/// Optional extractors decide which failures represent absence.
+pub trait OptionalFromHandler<'a, S> {
+    fn optional(route: &MatchedPath<'a>, state: &S) -> Result<core::Option<Self>, Response>;
+}
+
+impl<'a, S, T: OptionalFromHandler<'a, S>> FromHandler<'a, S, OptionalParts> for core::Option<T> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        T::optional(route, state)
+    }
+}
+
+impl<'a, S, T: FromRequestParts<'a>> FromHandler<'a, S, Parts> for T
+    where T::Rejection: IntoResponse {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        T::for_handler(route.request())
+    }
+}
+
+impl<'a, S, T: FromRef<S>> FromHandler<'a, S, AppState> for State<T> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        Ok(State(T::from_ref(state)))
+    }
+}
+
+impl<'a, S, T: FromRequest<'a>> FromHandler<'a, S, Body> for T
+    where T::Rejection: IntoResponse {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        T::for_handler(route.request())
+    }
+}
+
+pub fn parts<'a, S, M: PartsOnly, T: FromHandler<'a, S, M>>(route: &MatchedPath<'a>, state: &S)
+    -> Result<T, Response> { T::from_handler(route, state) }
+
+pub fn last<'a, S, M, T: FromHandler<'a, S, M>>(route: &MatchedPath<'a>, state: &S)
+    -> Result<T, Response> { T::from_handler(route, state) }
+
+/// Generate an async dispatcher. Infer argument and rejection types
+/// from the handler signatures. Only the last argument can read a body.
+#[macro_export]
+macro_rules! handlers {
+    ($vis:vis $name:ident($state:ty) { $($id:literal => $call:ident($($arg:ident),* $(,)?)),+ $(,)? }) => {
+        $vis async fn $name(router: $crate::Router, mut req: $crate::Request, state: $state) -> $crate::Response {
+            let route = match router.recognize_mut(&mut req) {
+                Ok(r) => r, Err(e) => return $crate::Response::error(e),
+            };
+            if let core::Option::Some(r) = route.call_service() { return r; }
+            match route.handler {
+                $($id => $crate::handlers!(@args route state $call [] $($arg)*),)+
+                _ => $crate::Response::error($crate::Status::Internal),
+            }
+        }
+    };
+    // Argument labels describe slots. Give each a fresh local so repeated
+    // labels cannot shadow previous extracted values.
+    (@args $route:ident $state:ident $call:ident [] $($args:tt)*) => {
+        $crate::handlers!(@take $route $state $call []
+            [__a __b __c __d __e __f __g __h __i __j __k __l __m __n __o __p] $($args)*)
+    };
+    (@take $route:ident $state:ident $call:ident [$($done:ident)*]
+        [$next:ident $($rest:ident)*] $arg:ident $($tail:tt)+) => {{
+        let $next = match $crate::handler::parts(&$route, &$state) {
+            Ok(v) => v, Err(e) => return e,
+        };
+        $crate::handlers!(@take $route $state $call [$($done)* $next] [$($rest)*] $($tail)+)
+    }};
+    (@take $route:ident $state:ident $call:ident [$($done:ident)*]
+        [$last:ident $($rest:ident)*] $arg:ident) => {{
+        let $last = match $crate::handler::last(&$route, &$state) {
+            Ok(v) => v, Err(e) => return e,
+        };
+        $crate::response::IntoResponse::into_response($call($($done,)* $last).await)
+    }};
+    (@take $route:ident $state:ident $call:ident [] $slots:tt) => {
+        $crate::response::IntoResponse::into_response($call().await)
+    };
+}

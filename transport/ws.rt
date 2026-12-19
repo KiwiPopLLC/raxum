@@ -1,0 +1,219 @@
+//! Dedicated HTTP/1.1 WebSocket connections. Retain read-ahead across upgrade.
+use super::{Pending, read_next};
+use raxum::{Request, Status, Response, Param};
+use raxum::extract::{FromRequestParts, WebSocketUpgrade};
+use raxum::extract::ws::Decoder;
+pub use raxum::extract::ws::{Message, Error, Payload};
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct Upgrade<I> { io: I, input: Pending, req: Request, upgrade: WebSocketUpgrade }
+
+#[derive(Drop)]
+pub struct WebSocket<I> {
+    io: I,
+    input: Pending,
+    upgrade: WebSocketUpgrade,
+    decoder: Decoder,
+    sent_close: bool,
+    done: bool,
+}
+
+async fn respond<I: AsyncWrite>(io: &mut I, response: &Response) -> Result<(), isize> {
+    if let Err(e) = io.write_all(&response.bytes, response.len).await { return Err(e); }
+    io.flush().await
+}
+
+/// Receive one request, replying with an HTTP error for an invalid upgrade.
+pub async fn receive<I: AsyncRead + AsyncWrite + Drop>(mut io: I) -> Result<Upgrade<I>, Status> {
+    let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
+    let req = match read_next(&mut io, &mut input).await {
+        Ok(r) => r,
+        Err(e) => {
+            respond(&mut io, &Response::error(Status::BadRequest)).await;
+            return Err(e);
+        }
+    };
+    let upgrade = match WebSocketUpgrade::from_request_parts(&req) {
+        Ok(u) => u,
+        Err(e) => {
+            let status = if e.as_u16() == 405 { Status::MethodNotAllowed }
+                else if e.as_u16() == 431 { Status::TooLarge } else { Status::BadRequest };
+            respond(&mut io, &Response::error(status)).await;
+            return Err(e);
+        }
+    };
+    Ok(Upgrade { io, input, req, upgrade })
+}
+
+impl<I: AsyncRead + AsyncWrite + Drop> Upgrade<I> {
+    pub fn max_frame_size(mut self, max: usize) -> Self {
+        self.upgrade = self.upgrade.max_frame_size(max);
+        self
+    }
+    pub fn max_message_size(mut self, max: usize) -> Self {
+        self.upgrade = self.upgrade.max_message_size(max);
+        self
+    }
+    pub fn accept_unmasked_frames(mut self, accept: bool) -> Self {
+        self.upgrade = self.upgrade.accept_unmasked_frames(accept);
+        self
+    }
+    pub fn protocols<const N: usize, const M: usize>(mut self, names: &[[u8; N]; M]) -> Self {
+        self.upgrade = self.upgrade.protocols(names);
+        self
+    }
+    pub fn request(&self) -> &Request { &self.req }
+    pub fn protocol<const N: usize>(mut self, name: &[u8; N]) -> Self {
+        self.upgrade = self.upgrade.protocol(name);
+        self
+    }
+    pub fn requested_protocols(&self) -> raxum::extract::ws::RequestedProtocols<'_> {
+        self.upgrade.requested_protocols()
+    }
+    pub fn set_selected_protocol(&mut self, protocol: Param) -> Result<(), Status> {
+        self.upgrade.set_selected_protocol(protocol)
+    }
+    pub fn selected_protocol(&self) -> core::Option<&Param> { self.upgrade.selected_protocol() }
+    pub async fn reject(mut self, response: &Response) -> Result<(), isize> {
+        respond(&mut self.io, response).await
+    }
+    pub async fn on_upgrade(mut self) -> Result<WebSocket<I>, isize> {
+        if let Err(e) = respond(&mut self.io, &self.upgrade.response()).await { return Err(e); }
+        let decoder = self.upgrade.decoder();
+        Ok(WebSocket { io: self.io, input: self.input, upgrade: self.upgrade, decoder,
+            sent_close: false, done: false })
+    }
+}
+
+impl<I: AsyncRead + AsyncWrite + Drop> WebSocket<I> {
+    pub fn protocol(&self) -> core::Option<&Param> { self.upgrade.selected_protocol() }
+
+    /// Cancellation during a write or flush leaves the socket terminal.
+    pub async fn send(&mut self, msg: Message) -> Result<(), Error> {
+        if self.done || self.sent_close { return Err(Error::Closed); }
+        let wire = match msg.encode() { Ok(w) => w, Err(e) => return Err(e) };
+        self.done = true;
+        if let Err(e) = self.io.write_all(&wire.bytes, wire.len).await { return Err(Error::Io(e)); }
+        if let Err(e) = self.io.flush().await { return Err(Error::Io(e)); }
+        self.sent_close = msg.is_close();
+        self.done = false;
+        Ok(())
+    }
+
+    /// Preserve partial input on cancellation while reading. Automatic
+    /// replies follow the same cancellation rules as explicit writes.
+    pub async fn recv(&mut self) -> core::Option<Result<Message, Error>> {
+        if self.done { return None; }
+        loop {
+            if self.input.start == self.input.end {
+                let n = match self.io.read(&mut self.input.bytes).await {
+                    Ok(0) => { self.done = true; return Some(Err(Error::Incomplete)); }
+                    Err(e) => { self.done = true; return Some(Err(Error::Io(e))); }
+                    Ok(n) => n,
+                };
+                self.input.start = 0;
+                self.input.end = n;
+            }
+            let byte = self.input.bytes[self.input.start];
+            self.input.start += 1;
+            let msg = match self.decoder.push(byte) {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => { self.done = true; return Some(Err(e)); }
+            };
+            if !self.sent_close {
+                match &msg {
+                    Message::Ping(p) => if let Err(e) = self.send(Message::Pong(*p)).await { return Some(Err(e)); },
+                    Message::Close(p) => if let Err(e) = self.send(Message::Close(*p)).await { return Some(Err(e)); },
+                    _ => {}
+                }
+            }
+            if msg.is_close() { self.done = true; }
+            return Some(Ok(msg));
+        }
+    }
+}
+
+use rokio::sync::oneshot;
+use core::Option;
+
+/// Register a callback from an ordinary router handler. The stream type
+/// is inferred from the callback and must match the serving listener.
+pub trait UpgradeExt {
+    fn on_upgrade<I, F>(self, callback: fn(WebSocket<I>) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, F: Future<Output = ()> + Drop + 'static;
+    fn on_upgrade_with<I, C, F>(self, context: C, callback: fn(WebSocket<I>, C) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, C: Drop + 'static,
+            F: Future<Output = ()> + Drop + 'static;
+}
+
+#[derive(Drop)]
+struct Handoff<I: Drop + 'static> {
+    upgrade: WebSocketUpgrade,
+    tx: oneshot::Sender<'static, WebSocket<I>>,
+}
+
+async fn deliver<I: Drop + 'static, C: Drop + 'static, F: Future<Output = ()> + Drop + 'static>(
+    rx: oneshot::Receiver<'static, WebSocket<I>>, context: C, callback: fn(WebSocket<I>, C) -> F) {
+    // Replacing the response, canceling the request or failing the flush
+    // drops the sole sender. Never invoke user code on these paths.
+    if let Ok(socket) = rx.await { callback(socket, context).await; }
+}
+
+async fn plain<I: Drop + 'static, F: Future<Output = ()> + Drop + 'static>(
+    socket: WebSocket<I>, callback: fn(WebSocket<I>) -> F) {
+    callback(socket).await;
+}
+
+impl UpgradeExt for WebSocketUpgrade {
+    fn on_upgrade<I, F>(self, callback: fn(WebSocket<I>) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, F: Future<Output = ()> + Drop + 'static {
+        self.on_upgrade_with(callback, plain::<I, F>)
+    }
+
+    fn on_upgrade_with<I, C, F>(self, context: C, callback: fn(WebSocket<I>, C) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, C: Drop + 'static,
+            F: Future<Output = ()> + Drop + 'static {
+        let (tx, rx) = match oneshot::owned_channel::<WebSocket<I>>() {
+            Ok(pair) => pair, Err(_) => return Response::error(Status::Internal),
+        };
+        let mut response = self.response();
+        if let Err(_) = response.extensions_mut().insert(Handoff { upgrade: self, tx }) {
+            return Response::error(Status::Internal);
+        }
+        let handle = rokio::spawn(deliver(rx, context, callback));
+        if handle.is_finished() { return Response::error(Status::Internal); }
+        response
+    }
+}
+
+pub(super) fn offer(req: &Request) -> Option<WebSocketUpgrade> {
+    if !req.requests_websocket() { return None; }
+    match WebSocketUpgrade::from_request_parts(req) {
+        Ok(ws) => Some(ws), Err(_) => None,
+    }
+}
+
+pub(super) fn switching(response: &Response) -> bool {
+    response.len >= 12 && response.bytes[9] == b'1' && response.bytes[10] == b'0' && response.bytes[11] == b'1'
+}
+
+pub(super) async fn switch<I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static>(
+    mut stream: I, input: Pending, original: Option<WebSocketUpgrade>, mut response: Response) {
+    if let Some(offer) = original {
+        if let Some(pending) = response.extensions_mut().remove::<Handoff<I>>() {
+            if !pending.tx.is_closed() && offer.same_offer(&pending.upgrade)
+                && pending.upgrade.accepts_response(&response) {
+                if let Err(_) = respond(&mut stream, &response).await { return; }
+                let decoder = pending.upgrade.decoder();
+                let _ = pending.tx.send(WebSocket { io: stream, input, upgrade: pending.upgrade,
+                    decoder, sent_close: false, done: false });
+                return;
+            }
+        }
+    }
+    // A bare 101 or a callback for a different transport cannot take this socket.
+    respond(&mut stream, &Response::error(Status::Internal)).await;
+}

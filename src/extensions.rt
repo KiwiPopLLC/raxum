@@ -1,0 +1,158 @@
+//! Request-local values keyed by the compiler's complete static type.
+use core::any::{Any, TypeId};
+use core::Option::{self, None, Some};
+use core::{mem, Copy};
+use crate::{Request, Status};
+use crate::extract::FromRequestParts;
+
+struct Entry {
+    id: TypeId,
+    data: *mut u8,
+    destroy: fn(*mut u8),
+}
+
+fn destroy<T: Drop>(data: *mut u8) {
+    // Installed only with a live T in this entry's private page.
+    unsafe { mem::drop_in_place(data as *mut T); }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy)(self.data);
+            mem::unmap_pages(self.data, 4096);
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Extensions { entries: [Option<Entry>; 8], len: usize }
+
+impl Extensions {
+    pub fn new() -> Self {
+        Extensions { entries: [None, None, None, None, None, None, None, None], len: 0 }
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    fn find<T: Any>(&self) -> usize {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Some(e) = &self.entries[i] {
+                if e.id.is::<T>() { return i; }
+            }
+            i += 1;
+        }
+        self.len
+    }
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        let i = self.find::<T>();
+        if i < self.len {
+            if let Some(e) = &self.entries[i] {
+                // find checked the type and this borrow keeps the page alive.
+                return Some(unsafe { &*(e.data as *const T) });
+            }
+        }
+        None
+    }
+    pub fn get_mut<T: Any>(&mut self) -> Option<&mut T> {
+        let i = self.find::<T>();
+        if i < self.len {
+            if let Some(e) = &mut self.entries[i] {
+                // Same type check, with exclusive access to all entries.
+                return Some(unsafe { &mut *(e.data as *mut T) });
+            }
+        }
+        None
+    }
+    pub fn insert<T: Any + Drop>(&mut self, value: T) -> Result<Option<T>, isize> {
+        if let Some(slot) = self.get_mut::<T>() {
+            return Ok(Some(mem::replace(slot, value)));
+        }
+        if self.len == 8 { return Err(-28); }
+        if mem::size_of::<T>() > 4096 || mem::align_of::<T>() > 4096 { return Err(-75); }
+        let data = unsafe { mem::map_pages(4096) };
+        if mem::addr(data) == 0 { return Err(-12); }
+        // One aligned page for T. No typed reference exists before store.
+        unsafe { mem::store(data as *mut T, value); }
+        self.entries[self.len] = Some(Entry { data, id: TypeId::of::<T>(), destroy: destroy::<T> });
+        self.len += 1;
+        Ok(None)
+    }
+    pub fn remove<T: Any>(&mut self) -> Option<T> {
+        let i = self.find::<T>();
+        if i == self.len { return None; }
+        self.len -= 1;
+        let last = mem::replace(&mut self.entries[self.len], None);
+        let entry = if i == self.len { last } else { mem::replace(&mut self.entries[i], last) };
+        match entry {
+            Some(mut e) => {
+                // Exclusive ownership after removal. Move T out exactly
+                // once and leave the page cleanup to Entry::drop.
+                e.destroy = moved;
+                Some(unsafe { mem::load(e.data as *const T) })
+            }
+            None => None,
+        }
+    }
+    pub fn clear(&mut self) {
+        while self.len > 0 {
+            self.len -= 1;
+            self.entries[self.len] = None;
+        }
+    }
+}
+fn moved(_: *mut u8) {}
+
+#[derive(Copy, Drop)]
+pub struct Extension<T>(pub T);
+
+impl<'a, T: Any + Copy> FromRequestParts<'a> for Extension<T> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.extensions().get::<T>() {
+            Some(t) => Ok(Extension(*t)), None => Err(Status::Internal),
+        }
+    }
+}
+
+impl<'a, T: Any + Copy> FromRequestParts<'a> for Option<Extension<T>> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.extensions().get::<T>() {
+            Some(t) => Ok(Some(Extension(*t))), None => Ok(None),
+        }
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct ConnectInfo<T>(pub T);
+#[derive(Copy, Drop)]
+pub struct MockConnectInfo<T>(pub T);
+
+impl<'a, T: Any + Copy> FromRequestParts<'a> for ConnectInfo<T> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        if let Some(info) = req.extensions().get::<ConnectInfo<T>>() { return Ok(*info); }
+        match req.extensions().get::<MockConnectInfo<T>>() {
+            Some(mock) => Ok(ConnectInfo(mock.0)), None => Err(Status::Internal),
+        }
+    }
+}
+
+/// Convert a listener's owned peer address once per connection.
+pub trait Connected<A> { fn connect_info(addr: A) -> Self; }
+impl<A> Connected<A> for A { fn connect_info(addr: A) -> A { addr } }
+
+impl<T: Any + Drop> crate::response::IntoResponseParts for Extension<T> {
+    fn into_response_parts(self, mut response: crate::Response) -> crate::Response {
+        match response.extensions_mut().insert(self.0) {
+            Ok(_) => response, Err(_) => crate::Response::error(Status::Internal),
+        }
+    }
+}
+
+impl<T: Any + Drop> crate::response::IntoResponse for Extension<T> {
+    fn into_response(self) -> crate::Response {
+        crate::response::IntoResponseParts::into_response_parts(self, crate::response::IntoResponse::into_response(()))
+    }
+}

@@ -1,0 +1,587 @@
+//! Flat URL-encoded records. Keep tokens as text until a field requests a type.
+use crate::path_error::{Hint, PathRejection};
+use crate::form_error::{Cursor, FormReason, QueryRejection, FormRejection};
+use raxum::{Request, Response, Status};
+use raxum::extract::{FromRequest, FromRequestParts, Raw};
+use raxum::response::IntoResponse;
+use raxum::http::Method;
+use ravel::{Decimal, Deserialize, Deserializer, DeserializerExt, Document, Error, Kind, Serialize, Serializer, Text, ValueRef};
+
+#[derive(Drop)]
+pub struct Query<T>(pub T);
+#[derive(Drop)]
+pub struct Form<T>(pub T);
+
+impl<T: Deserialize> Query<T> {
+    pub fn try_from_uri(req: &Request) -> Result<Self, Status> {
+        match Self::try_from_uri_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
+    }
+
+    pub fn try_from_uri_detailed(req: &Request) -> Result<Self, QueryRejection> {
+        let raw = match req.raw_query() {
+            Ok(v) => v, Err(e) => return Err(QueryRejection::BytesRejection(e)),
+        };
+        let cursor = Cursor::new();
+        match decode(raw, &cursor) {
+            Ok(v) => Ok(Query(v)),
+            Err(e) => Err(QueryRejection::FailedToDeserializeQueryString(cursor.failure(e))),
+        }
+    }
+}
+
+impl<'a, T: Deserialize> FromRequestParts<'a> for Query<T> {
+    type Rejection = Status;
+    fn for_handler(req: &'a Request) -> Result<Self, Response> {
+        match Self::try_from_uri_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { Query::try_from_uri(req) }
+}
+
+impl<'a, T: Deserialize> FromRequest<'a> for Form<T> {
+    type Rejection = Status;
+    fn for_handler(req: &'a Request) -> Result<Self, Response> {
+        match Self::from_request_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        match Self::from_request_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
+    }
+}
+
+impl<T: Deserialize> Form<T> {
+    pub fn from_request_detailed(req: &Request) -> Result<Self, FormRejection> {
+        let raw = match req.raw_form() {
+            Ok(v) => v,
+            Err(Status::UnsupportedMediaType) => return Err(FormRejection::InvalidFormContentType),
+            Err(e) => return Err(FormRejection::BytesRejection(e)),
+        };
+        let cursor = Cursor::new();
+        match decode(core::Option::Some(raw), &cursor) {
+            Ok(v) => Ok(Form(v)),
+            Err(e) => if req.method() == Method::GET || req.method() == Method::HEAD {
+                Err(FormRejection::FailedToDeserializeForm(cursor.failure(e)))
+            } else { Err(FormRejection::FailedToDeserializeFormBody(cursor.failure(e))) },
+        }
+    }
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 16 }
+}
+
+fn token(doc: &mut Document<66, 4096>, src: &[u8; 4096], mut i: usize, end: usize) -> Result<(), Error> {
+    let mut bytes = [0u8; 128];
+    let mut n = 0usize;
+    while i < end {
+        if n == 128 { return Err(Error::Capacity); }
+        let mut b = src[i];
+        i += 1;
+        if b == b'+' { b = 32; }
+        else if b == b'%' && end - i >= 2 {
+            let hi = hex(src[i]);
+            let lo = hex(src[i + 1]);
+            if hi < 16 && lo < 16 { b = hi * 16 + lo; i += 2; }
+        }
+        bytes[n] = b;
+        n += 1;
+    }
+    if ravel::utf8_error(&bytes, n) == n { return doc.serialize_str(&bytes, n); }
+    // form_urlencoded uses UTF-8 replacement per maximal invalid subpart.
+    // A bad continuation can start another character, so leave it for the next pass.
+    let mut out = [0u8; 128];
+    let mut written = 0usize;
+    let mut at = 0usize;
+    while at < n {
+        let first = bytes[at];
+        let width = if first < 128 { 1usize } else if first < 194 || first > 244 { 0 }
+            else if first < 224 { 2 } else if first < 240 { 3 } else { 4 };
+        let mut used = 1usize;
+        while used < width && at + used < n {
+            let b = bytes[at + used];
+            if b < 128 || b > 191 { break; }
+            if used == 1 && ((first == 224 && b < 160) || (first == 237 && b >= 160)
+                || (first == 240 && b < 144) || (first == 244 && b > 143)) { break; }
+            used += 1;
+        }
+        if used != width {
+            if written > 125 { return Err(Error::Capacity); }
+            out[written] = 239;
+            out[written + 1] = 191;
+            out[written + 2] = 189;
+            written += 3;
+        } else {
+            if written + used > 128 { return Err(Error::Capacity); }
+            let mut j = 0usize;
+            while j < used { out[written] = bytes[at + j]; written += 1; j += 1; }
+        }
+        at += used;
+    }
+    doc.serialize_str(&out, written)
+}
+
+fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>, cursor: &Cursor) -> Result<T, Error> {
+    let mut src = [0u8; 4096];
+    let len = match raw {
+        core::Option::None => 0usize,
+        core::Option::Some(v) => match v.copy_to(&mut src) { Ok(n) => n, _ => return Err(Error::Capacity) },
+    };
+    let mut doc = Document::<66, 4096>::new();
+    if let Err(e) = doc.serialize_map() { return Err(e); }
+    let mut i = 0usize;
+    while i < len {
+        if src[i] == b'&' { i += 1; continue; }
+        let start = i;
+        while i < len && src[i] != b'=' && src[i] != b'&' { i += 1; }
+        if let Err(e) = token(&mut doc, &src, start, i) { return Err(e); }
+        if i < len && src[i] == b'=' { i += 1; }
+        let value = i;
+        while i < len && src[i] != b'&' { i += 1; }
+        if let Err(e) = token(&mut doc, &src, value, i) { return Err(e); }
+    }
+    if let Err(e) = doc.end() { return Err(e); }
+    let root = match doc.root() { Ok(v) => v, Err(e) => return Err(e) };
+    let mut groups = Groups { first: [0usize; 32], group: [0usize; 32], counts: [0usize; 32], len: 0 };
+    if root.len() > 32 { return Err(Error::Capacity); }
+    let mut at = 0usize;
+    while at < root.len() {
+        let key = match root.get_entry(at) { Ok((k, _)) => k, Err(e) => return Err(e) };
+        let text = match key.as_str() { Ok(t) => t, Err(e) => return Err(e) };
+        let mut g = 0usize;
+        while g < groups.len {
+            let prev = match root.get_entry(groups.first[g]) { Ok((k, _)) => k, Err(e) => return Err(e) };
+            if prev.equals(text.bytes(), text.len()) { break; }
+            g += 1;
+        }
+        if g == groups.len { groups.first[g] = at; groups.len += 1; }
+        groups.group[at] = g;
+        groups.counts[g] += 1;
+        at += 1;
+    }
+    T::deserialize(&Field(root, View::Root(&groups), cursor))
+}
+
+// Map access groups equal decoded keys. Sequence access at the root
+// preserves all pairs in wire order, including interleaved duplicates.
+#[derive(Drop)]
+struct Groups { first: [usize; 32], group: [usize; 32], counts: [usize; 32], len: usize }
+
+#[derive(Copy, Drop)]
+enum View<'a> {
+    Root(&'a Groups), Values(&'a Groups, usize), Pair(usize), Part,
+    Path, PathValue(ValueRef<'a, 66, 4096>), PathKey,
+}
+
+#[derive(Drop)]
+struct Field<'a>(ValueRef<'a, 66, 4096>, View<'a>, &'a Cursor);
+
+impl<'a> Field<'a> {
+    fn path(&self) -> bool { match self.1 { View::Path | View::PathValue(_) => true, _ => false } }
+
+    fn scalar(&self) -> Result<ValueRef<'a, 66, 4096>, Error> {
+        if let View::Values(groups, g) = self.1 {
+            if groups.counts[g] != 1 { return Err(Error::DuplicateKey); }
+            return match self.0.get_entry(groups.first[g]) { Ok((_, v)) => Ok(v), Err(e) => Err(e) };
+        }
+        if self.path() && self.0.is_object() {
+            if self.0.len() != 1 { self.2.path(Hint::Count(1)); return Err(Error::Index); }
+            return match self.0.get_entry(0) { Ok((_, v)) => Ok(v), Err(e) => Err(e) };
+        }
+        Ok(self.0)
+    }
+
+    fn number(&self, signed: bool, float: bool) -> Result<Decimal, Error> {
+        if let View::PathKey = self.1 { return Err(Error::TypeMismatch); }
+        let mut buf = [0u8; 128];
+        let n = match self.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
+        if n == 0 {
+            self.2.reason(if float { FormReason::EmptyFloat } else { FormReason::EmptyInteger });
+            return Err(Error::Number);
+        }
+        self.2.reason(if float { FormReason::InvalidFloat } else { FormReason::InvalidDigit });
+        let mut i = if buf[0] == b'+' || buf[0] == b'-' { 1usize } else { 0usize };
+        if i == n || buf[i] < 48 || buf[i] > 57 { return Err(Error::Number); }
+        if !float {
+            if !signed && buf[0] == b'-' { return Err(Error::Number); }
+            let mut at = i;
+            while at < n {
+                if buf[at] < 48 || buf[at] > 57 { return Err(Error::Number); }
+                at += 1;
+            }
+            // Narrowing in the caller may still reject a well-formed integer.
+            self.2.reason(if buf[0] == b'-' { FormReason::Underflow } else { FormReason::Overflow });
+        }
+        let mut j = if buf[0] == b'-' { 1usize } else { 0usize };
+        while i + 1 < n && buf[i] == 48 && buf[i + 1] >= 48 && buf[i + 1] <= 57 { i += 1; }
+        while i < n { buf[j] = buf[i]; j += 1; i += 1; }
+        Decimal::from_slice(&buf, j)
+    }
+}
+
+macro_rules! numeric {
+    ($method:ident, $ty:ty, $signed:expr, $float:expr) => {
+        fn $method(&self) -> Result<$ty, Error> {
+            match self.number($signed, $float) { Ok(v) => v.$method(), Err(e) => Err(e) }
+        }
+    };
+}
+
+impl<'a> Deserializer for Field<'a> {
+    fn expect_scalar(&self, name: &'static str) {
+        if self.path() {
+            if let Ok(v) = self.scalar() {
+                if let Ok(value) = v.as_str() { self.2.path(Hint::Scalar(name, value)); }
+            }
+        }
+    }
+    fn deserialize_unit<T, V: ravel::Visitor<T>>(&self, visitor: &mut V) -> Result<T, Error> {
+        if self.path() && self.0.is_object() { visitor.visit_unit() } else { Err(Error::TypeMismatch) }
+    }
+    fn deserialize_value<T: Deserialize>(&self) -> Result<T, Error> {
+        // A rename or alias lookup can probe more keys after finding a
+        // match. Use the actual submitted name when decoding that value.
+        if let View::Values(groups, g) = self.1 {
+            if let Ok((key, _)) = self.0.get_entry(groups.first[g]) {
+                if let Ok(t) = key.as_str() { self.2.key(t.bytes(), t.len()); }
+            }
+        }
+        T::deserialize(self)
+    }
+
+    fn deserialize_char<T, V: ravel::Visitor<T>>(&self, visitor: &mut V) -> Result<T, Error> {
+        // A single path capture is exposed as a scalar even at the map root.
+        if !self.path() {
+            if let Err(e) = self.scalar() { return Err(e); }
+            self.2.reason(FormReason::Character);
+            return self.deserialize_str(visitor);
+        }
+        let value = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
+        match char::deserialize(&value) {
+            Ok(c) => visitor.visit_char(c), Err(e) => Err(e),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self.1 {
+            View::Pair(_) => Kind::Array,
+            View::Values(groups, g) => if groups.counts[g] > 1 { Kind::Array } else { Kind::String },
+            _ => self.0.kind(),
+        }
+    }
+    fn is_none<T: Deserialize>(&self) -> bool {
+        if self.path() || !T::is_numeric_or_bool() { return false; }
+        match self.scalar() { Ok(v) => v.is_string() && v.len() == 0, _ => false }
+    }
+    fn len(&self) -> usize {
+        match self.1 {
+            View::Root(groups) => groups.len,
+            View::Pair(_) => 2,
+            View::Values(groups, g) => if groups.counts[g] > 1 { groups.counts[g] }
+                else { match self.scalar() { Ok(v) => v.len(), Err(_) => 0 } },
+            _ => self.0.len(),
+        }
+    }
+    fn get<const N: usize>(&self, key: &[u8; N], len: usize) -> Result<Self, Error> {
+        if self.path() {
+            return match self.0.get(key, len) {
+                Ok(v) => {
+                    self.2.key(key, len);
+                    self.2.path(Hint::Unknown);
+                    Ok(Field(v, View::Path, self.2))
+                }
+                Err(e) => {
+                    if let Ok(t) = Text::from_bytes(key, len) { self.2.path(Hint::Missing(t)); }
+                    Err(e)
+                }
+            };
+        }
+        if let View::Root(groups) = self.1 {
+            self.2.key(key, len);
+            let mut i = 0usize;
+            while i < groups.len {
+                let k = match self.0.get_entry(groups.first[i]) { Ok((v, _)) => v, Err(e) => return Err(e) };
+                if k.equals(key, len) { return Ok(Field(self.0, View::Values(groups, i), self.2)); }
+                i += 1;
+            }
+            return Err(Error::MissingKey);
+        }
+        Err(Error::TypeMismatch)
+    }
+    fn get_entry(&self, i: usize) -> Result<(Self, Self), Error> {
+        if let View::Root(groups) = self.1 {
+            if i >= groups.len { return Err(Error::Index); }
+            return match self.0.get_entry(groups.first[i]) {
+                Ok((k, _)) => {
+                    if let Ok(key) = k.as_str() { self.2.key(key.bytes(), key.len()); }
+                    Ok((Field(k, View::Part, self.2), Field(self.0, View::Values(groups, i), self.2)))
+                }
+                Err(e) => Err(e),
+            };
+        }
+        if !self.path() { return Err(Error::TypeMismatch); }
+        let (k, v) = match self.0.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) };
+        if let Ok(t) = k.as_str() { self.2.key(t.bytes(), t.len()); }
+        self.2.path(Hint::Unknown);
+        Ok((Field(k, View::PathKey, self.2), Field(v, View::Path, self.2)))
+    }
+    fn sequence_len(&self) -> Result<usize, Error> {
+        match self.1 {
+            View::Root(_) => Ok(self.0.len()),
+            View::Values(groups, g) => Ok(groups.counts[g]),
+            View::Path => self.tuple_len(),
+            _ => Err(Error::TypeMismatch),
+        }
+    }
+    fn tuple_len(&self) -> Result<usize, Error> {
+        if let View::Pair(_) = self.1 { return Ok(2); }
+        if let View::PathValue(_) = self.1 { return Ok(2); }
+        if self.path() && self.0.is_object() { Ok(self.0.len()) } else { Err(Error::TypeMismatch) }
+    }
+    fn check_tuple_struct_len(&self, expected: usize) -> Result<(), Error> {
+        if self.path() && self.0.is_object() && self.0.len() != expected {
+            self.2.path(Hint::Count(expected));
+            return Err(Error::Index);
+        }
+        Ok(())
+    }
+    fn get_index(&self, mut i: usize) -> Result<Self, Error> {
+        match self.1 {
+            View::Root(_) => if i < self.0.len() { Ok(Field(self.0, View::Pair(i), self.2)) } else { Err(Error::Index) },
+            View::Values(groups, g) => {
+                self.2.element(i);
+                let mut at = groups.first[g];
+                while at < self.0.len() {
+                    if groups.group[at] == g {
+                        if i == 0 {
+                            return match self.0.get_entry(at) { Ok((_, v)) => Ok(Field(v, View::Part, self.2)), Err(e) => Err(e) };
+                        }
+                        i -= 1;
+                    }
+                    at += 1;
+                }
+                Err(Error::Index)
+            }
+            View::Pair(at) => {
+                self.2.element(at);
+                let (k, v) = match self.0.get_entry(at) { Ok(pair) => pair, Err(e) => return Err(e) };
+                if i > 1 { return Err(Error::Index); }
+                Ok(Field(if i == 0 { k } else { v }, View::Part, self.2))
+            }
+            View::Path => {
+                self.2.element(i);
+                self.2.path(Hint::Unknown);
+                let (k, v) = match self.0.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) };
+                Ok(Field(v, View::PathValue(k), self.2))
+            }
+            // In sequence position Axum also accepts a (capture name, value)
+            // tuple. The second element parses as an unkeyed scalar.
+            View::PathValue(key) => {
+                self.2.unkeyed();
+                if i == 1 { return Ok(Field(self.0, View::Path, self.2)); }
+                if i != 0 { return Err(Error::Index); }
+                Ok(Field(key, View::PathKey, self.2))
+            }
+            View::Part | View::PathKey => Err(Error::TypeMismatch),
+        }
+    }
+    fn copy_to<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<usize, Error> {
+        match self.scalar() { Ok(v) => v.copy_to(bytes), Err(e) => Err(e) }
+    }
+    fn as_str(&self) -> Result<Text, Error> {
+        match self.scalar() { Ok(v) => v.as_str(), Err(e) => Err(e) }
+    }
+    fn as_bool(&self) -> Result<bool, Error> {
+        if let View::PathKey = self.1 { return Err(Error::TypeMismatch); }
+        self.2.reason(FormReason::Boolean);
+        let v = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
+        if v.equals(b"true", 4) || (!self.path() && v.equals(b"on", 2)) { return Ok(true); }
+        if v.equals(b"false", 5) { return Ok(false); }
+        Err(Error::TypeMismatch)
+    }
+    numeric!(as_u64, u64, false, false);
+    numeric!(as_i64, i64, true, false);
+    numeric!(as_u128, u128, false, false);
+    numeric!(as_i128, i128, true, false);
+    numeric!(as_f32, f32, true, true);
+    numeric!(as_f64, f64, true, true);
+}
+
+#[derive(Drop)]
+struct Encoded { bytes: [u8; 1792], len: usize }
+
+impl Encoded {
+    fn push(&mut self, b: u8) -> Result<(), Error> {
+        if self.len == 1792 { return Err(Error::Capacity); }
+        self.bytes[self.len] = b;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn literal<const N: usize>(&mut self, text: &[u8; N]) -> Result<(), Error> {
+        let mut i = 0usize;
+        while i < N {
+            if let Err(e) = self.push(text[i]) { return Err(e); }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn component(&mut self, value: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
+        let mut buf = [0u8; 128];
+        if value.is_boolean() {
+            return match value.as_bool() {
+                Ok(true) => self.literal(b"true"), Ok(false) => self.literal(b"false"), Err(e) => Err(e),
+            };
+        }
+        let n = match value.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
+        let mut i = 0usize;
+        let digits = b"0123456789ABCDEF";
+        while i < n {
+            let b = buf[i];
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || b == b'*' || b == b'-' || b == b'.' || b == b'_' {
+                if let Err(e) = self.push(b) { return Err(e); }
+            } else if b == 32 {
+                if let Err(e) = self.push(b'+') { return Err(e); }
+            } else {
+                if let Err(e) = self.push(b'%') { return Err(e); }
+                if let Err(e) = self.push(digits[(b / 16) as usize]) { return Err(e); }
+                if let Err(e) = self.push(digits[(b % 16) as usize]) { return Err(e); }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn pair(&mut self, key: &ValueRef<'_, 130, 4096>, value: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
+        if value.is_null() { return Ok(()); }
+        if value.is_array() || value.is_object() { return Err(Error::TypeMismatch); }
+        if self.len > 0 { if let Err(e) = self.push(b'&') { return Err(e); } }
+        if let Err(e) = self.component(key) { return Err(e); }
+        if let Err(e) = self.push(b'=') { return Err(e); }
+        self.component(value)
+    }
+
+    fn entry(&mut self, k: &ValueRef<'_, 130, 4096>, v: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
+        if !v.is_array() { return self.pair(k, v); }
+        let mut i = 0usize;
+        while i < v.len() {
+            let item = match v.get_index(i) { Ok(x) => x, Err(e) => return Err(e) };
+            if let Err(e) = self.pair(k, &item) { return Err(e); }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn encode<T: Serialize>(&mut self, data: &T) -> Result<(), Error> {
+        // 32 (key, value) tuples use 96 nodes plus the outer sequence.
+        let mut doc = Document::<130, 4096>::new();
+        if let Err(e) = ravel::to_value(data, &mut doc) { return Err(e); }
+        let root = match doc.root() { Ok(r) => r, Err(e) => return Err(e) };
+        if !root.is_object() && !root.is_array() { return Err(Error::TypeMismatch); }
+        let mut i = 0usize;
+        while i < root.len() {
+            let (k, v) = if root.is_array() {
+                let pair = match root.get_index(i) { Ok(p) => p, Err(e) => return Err(e) };
+                if !pair.is_array() || pair.len() != 2 { return Err(Error::TypeMismatch); }
+                let key = match pair.get_index(0) { Ok(x) => x, Err(e) => return Err(e) };
+                let value = match pair.get_index(1) { Ok(x) => x, Err(e) => return Err(e) };
+                (key, value)
+            } else {
+                match root.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) }
+            };
+            if let Err(e) = self.entry(&k, &v) { return Err(e); }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Serialize + Drop> IntoResponse for Form<T> {
+    fn into_response(self) -> Response {
+        let mut encoded = Encoded { bytes: [0u8; 1792], len: 0 };
+        if let Err(_) = encoded.encode(&self.0) { return Response::error(Status::Internal); }
+        Response::builder().header(b"Content-Type", b"application/x-www-form-urlencoded")
+            .body(&encoded.bytes, encoded.len)
+    }
+}
+
+macro_rules! deref {
+    ($name:ident) => {
+        impl<T> core::ops::Deref for $name<T> {
+            type Target = T;
+            fn deref(&self) -> &T { &self.0 }
+        }
+        impl<T> core::ops::DerefMut for $name<T> {
+            fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+        }
+    };
+}
+deref!(Query);
+deref!(Form);
+
+#[derive(Drop)]
+pub struct Path<T>(pub T);
+deref!(Path);
+
+impl<T: Deserialize> Path<T> {
+    pub fn from_matched(route: &raxum::routing::MatchedPath<'_>) -> Result<Self, Status> {
+        match Self::from_matched_detailed(route) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
+    }
+
+    pub fn optional_from_matched(route: &raxum::routing::MatchedPath<'_>) -> Result<core::Option<Self>, PathRejection> {
+        match Self::from_matched_detailed(route) {
+            Ok(v) => Ok(core::Option::Some(v)),
+            Err(PathRejection::FailedToDeserializePathParams(e)) => {
+                if let crate::PathErrorKind::WrongNumberOfParameters { got: 0, .. } = e.kind() {
+                    return Ok(core::Option::None);
+                }
+                Err(PathRejection::FailedToDeserializePathParams(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn from_matched_detailed(route: &raxum::routing::MatchedPath<'_>) -> Result<Self, PathRejection> {
+        let mut captures = route.path_params();
+        let mut doc = Document::<66, 4096>::new();
+        if let Err(_) = doc.serialize_map() { return Err(PathRejection::Capture(Status::Internal)); }
+        loop {
+            let (key, value) = match captures.next() {
+                Ok(core::Option::Some(pair)) => pair,
+                Ok(core::Option::None) => break,
+                Err(e) => return Err(PathRejection::Capture(e)),
+            };
+            let at = ravel::utf8_error(&value.bytes, value.len);
+            if at != value.len {
+                return match Text::from_bytes(&key.bytes, key.len) {
+                    Ok(name) => Err(PathRejection::invalid(name, at)),
+                    Err(_) => Err(PathRejection::Capture(Status::BadRequest)),
+                };
+            }
+            if let Err(_) = doc.serialize_str(&key.bytes, key.len) { return Err(PathRejection::Capture(Status::TooLarge)); }
+            if let Err(_) = doc.serialize_str(&value.bytes, value.len) { return Err(PathRejection::Capture(Status::TooLarge)); }
+        }
+        if let Err(_) = doc.end() { return Err(PathRejection::Capture(Status::Internal)); }
+        let root = match doc.root() { Ok(v) => v, _ => return Err(PathRejection::Capture(Status::Internal)) };
+        let cursor = Cursor::new();
+        match T::deserialize(&Field(root, View::Path, &cursor)) {
+            Ok(v) => Ok(Path(v)),
+            Err(e) => Err(PathRejection::decode(&cursor, root.len(), e)),
+        }
+    }
+}
+
+impl<'a, T: Deserialize> raxum::handler::FromMatchedParts<'a> for Path<T> {
+    type Rejection = PathRejection;
+    fn from_matched_parts(route: &raxum::routing::MatchedPath<'a>) -> Result<Self, PathRejection> {
+        Self::from_matched_detailed(route)
+    }
+}
+
+impl<'a, S, T: Deserialize> raxum::handler::OptionalFromHandler<'a, S> for Path<T> {
+    fn optional(route: &raxum::routing::MatchedPath<'a>, state: &S) -> Result<core::Option<Self>, Response> {
+        match Path::optional_from_matched(route) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
+}

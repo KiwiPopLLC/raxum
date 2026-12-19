@@ -1,0 +1,268 @@
+//! HTTP/1.1 server upgrades and RFC 6455 wire format.
+mod accept;
+use crate::{Request, Response, Status, Param};
+use crate::http::{Method, same, token};
+use super::FromRequestParts;
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct WebSocketUpgrade {
+    frame_limit: usize,
+    message_limit: usize,
+    unmasked: bool,
+    key: [u8; 24],
+    offered: Param,
+    has_offers: bool,
+    selected: Param,
+}
+
+fn valid_key(input: &[u8; 24]) -> bool {
+    let mut i = 0usize;
+    while i < 21 {
+        let c = input[i];
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 47) { return false; }
+        i += 1;
+    }
+    let c = input[21];
+    (c == 65 || c == 81 || c == 103 || c == 119) && input[22] == 61 && input[23] == 61
+}
+
+impl<'a> FromRequestParts<'a> for WebSocketUpgrade {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        if req.method() != Method::GET { return Err(Status::MethodNotAllowed); }
+        if !req.is_complete() || req.is_http_10() || req.body_len != 0 { return Err(Status::BadRequest); }
+        let mut connection = false;
+        let mut upgrade = false;
+        let mut version = false;
+        let mut nonce = false;
+        let mut key = [0u8; 24];
+        let mut has_offers = false;
+        let mut offered = Param { bytes: [0u8; 128], len: 0 };
+        let mut i = req.headers;
+        let bytes = &req.bytes;
+        while i < req.head - 2 {
+            let h = match req.header_at(i, req.head - 2) { Ok(v) => v, Err(e) => return Err(e) };
+            if same(bytes, i, h.colon, b"Connection") {
+                let mut j = h.start;
+                while j < h.end {
+                    while j < h.end && (bytes[j] == 32 || bytes[j] == 9) { j += 1; }
+                    let start = j;
+                    while j < h.end && token(bytes[j]) { j += 1; }
+                    if same(bytes, start, j, b"upgrade") { connection = true; }
+                    while j < h.end && bytes[j] != 44 { j += 1; }
+                    j += 1;
+                }
+            } else if same(bytes, i, h.colon, b"Upgrade") {
+                if upgrade || !same(bytes, h.start, h.end, b"websocket") { return Err(Status::BadRequest); }
+                upgrade = true;
+            } else if same(bytes, i, h.colon, b"Sec-WebSocket-Version") {
+                if version || !same(bytes, h.start, h.end, b"13") { return Err(Status::BadRequest); }
+                version = true;
+            } else if same(bytes, i, h.colon, b"Sec-WebSocket-Key") {
+                if nonce || h.end - h.start != 24 { return Err(Status::BadRequest); }
+                let mut j = 0usize;
+                while j < 24 { key[j] = bytes[h.start + j]; j += 1; }
+                nonce = true;
+            } else if same(bytes, i, h.colon, b"Sec-WebSocket-Protocol") {
+                if has_offers {
+                    if offered.len == 128 { return Err(Status::TooLarge); }
+                    offered.bytes[offered.len] = 44;
+                    offered.len += 1;
+                }
+                has_offers = true;
+                let mut j = h.start;
+                while j < h.end {
+                    if offered.len == 128 { return Err(Status::TooLarge); }
+                    offered.bytes[offered.len] = bytes[j];
+                    offered.len += 1;
+                    j += 1;
+                }
+            }
+            i = h.next;
+        }
+        if !connection || !upgrade || !version || !nonce || !valid_key(&key) { return Err(Status::BadRequest); }
+        Ok(WebSocketUpgrade { key, offered, has_offers, frame_limit: 4096, message_limit: 4096,
+            unmasked: false, selected: Param { bytes: [0u8; 128], len: 0 } })
+    }
+}
+
+/// Axum iterates a sorted set. Rescan the bounded header to find
+/// the next distinct value without allocating a separate token table.
+#[derive(Drop)]
+pub struct RequestedProtocols<'a> {
+    header: &'a Param,
+    previous: usize,
+    end: usize,
+    done: bool,
+}
+
+fn less(bytes: &[u8; 128], mut a: usize, end_a: usize, mut b: usize, end_b: usize) -> bool {
+    while a < end_a && b < end_b {
+        if bytes[a] != bytes[b] { return bytes[a] < bytes[b]; }
+        a += 1;
+        b += 1;
+    }
+    b < end_b
+}
+
+impl<'a> RequestedProtocols<'a> {
+    pub fn next(&mut self) -> core::Option<Param> {
+        if self.done { return None; }
+        let bytes = &self.header.bytes;
+        let mut best = 129usize;
+        let mut end = 0usize;
+        let mut i = 0usize;
+        while i <= self.header.len {
+            let mut left = i;
+            while i < self.header.len && bytes[i] != 44 { i += 1; }
+            let mut right = i;
+            while left < right && (bytes[left] == 32 || bytes[left] == 9) { left += 1; }
+            while left < right && (bytes[right - 1] == 32 || bytes[right - 1] == 9) { right -= 1; }
+            if (self.previous == 129 || less(bytes, self.previous, self.end, left, right))
+                && (best == 129 || less(bytes, left, right, best, end)) {
+                best = left;
+                end = right;
+            }
+            i += 1;
+        }
+        if best == 129 { self.done = true; return None; }
+        self.previous = best;
+        self.end = end;
+        match Param::raw(bytes, best, end) { Ok(p) => Some(p), Err(_) => None }
+    }
+}
+
+impl WebSocketUpgrade {
+    pub fn max_frame_size(mut self, max: usize) -> Self {
+        self.frame_limit = if max > 4096 { 4096 } else { max };
+        self
+    }
+    pub fn max_message_size(mut self, max: usize) -> Self {
+        self.message_limit = if max > 4096 { 4096 } else { max };
+        self
+    }
+    pub fn accept_unmasked_frames(mut self, accept: bool) -> Self {
+        self.unmasked = accept;
+        self
+    }
+    pub fn decoder(&self) -> Decoder {
+        Decoder::configured(self.frame_limit, self.message_limit, self.unmasked)
+    }
+    pub fn requested_protocols(&self) -> RequestedProtocols<'_> {
+        RequestedProtocols { header: &self.offered, previous: 129, end: 0, done: !self.has_offers }
+    }
+
+    /// Manual selection accepts unoffered names but only a single HTTP token.
+    pub fn set_selected_protocol(&mut self, protocol: Param) -> Result<(), Status> {
+        if protocol.len > 128 { return Err(Status::TooLarge); }
+        if protocol.len == 0 { return Err(Status::BadRequest); }
+        let mut i = 0usize;
+        while i < protocol.len {
+            if !token(protocol.bytes[i]) { return Err(Status::BadRequest); }
+            i += 1;
+        }
+        self.selected = protocol;
+        Ok(())
+    }
+    pub fn protocols<const N: usize, const M: usize>(mut self, names: &[[u8; N]; M]) -> Self {
+        self.selected.len = 0;
+        let mut i = 0usize;
+        while i < M {
+            self = self.protocol(&names[i]);
+            i += 1;
+        }
+        self
+    }
+
+    /// Call in order of server preference. The first exact match wins.
+    pub fn protocol<const N: usize>(mut self, name: &[u8; N]) -> Self {
+        if self.selected.len > 0 || N == 0 || N > 128 { return self; }
+        let mut i = 0usize;
+        while i < self.offered.len {
+            while i < self.offered.len && (self.offered.bytes[i] == 32 || self.offered.bytes[i] == 9) { i += 1; }
+            let mut n = 0usize;
+            while n < N && i < self.offered.len && token(name[n]) && self.offered.bytes[i] == name[n] {
+                i += 1;
+                n += 1;
+            }
+            while i < self.offered.len && (self.offered.bytes[i] == 32 || self.offered.bytes[i] == 9) { i += 1; }
+            if n == N && (i == self.offered.len || self.offered.bytes[i] == 44) {
+                let mut j = 0usize;
+                while j < N { self.selected.bytes[j] = name[j]; j += 1; }
+                self.selected.len = N;
+                break;
+            }
+            while i < self.offered.len && self.offered.bytes[i] != 44 { i += 1; }
+            i += 1;
+        }
+        self
+    }
+
+    pub fn selected_protocol(&self) -> core::Option<&Param> {
+        if self.selected.len == 0 { None } else { Some(&self.selected) }
+    }
+
+    pub fn response(&self) -> Response {
+        let mut response = Response::empty();
+        response.literal(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ");
+        response.literal(&accept::challenge(&self.key));
+        if self.selected.len > 0 {
+            response.literal(b"\r\nSec-WebSocket-Protocol: ");
+            response.append(&self.selected.bytes, self.selected.len);
+        }
+        response.literal(b"\r\n\r\n");
+        response
+    }
+}
+
+mod frame;
+pub use frame::{Decoder, Error, Message, Payload, Wire};
+
+impl WebSocketUpgrade {
+    /// A routed response must use this request's nonce and offered protocols.
+    pub fn same_offer(&self, other: &Self) -> bool {
+        if self.offered.len != other.offered.len { return false; }
+        let mut i = 0usize;
+        while i < 24 {
+            if self.key[i] != other.key[i] { return false; }
+            i += 1;
+        }
+        i = 0;
+        while i < self.offered.len {
+            if self.offered.bytes[i] != other.offered.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    /// Middleware may append application headers, but must leave the
+    /// handshake intact and cannot attach an HTTP body or negotiate extensions.
+    pub fn accepts_response(&self, response: &Response) -> bool {
+        let expected = self.response();
+        if response.len < expected.len || response.len > 2048 { return false; }
+        let b = &response.bytes;
+        let mut i = 0usize;
+        while i < expected.len - 2 {
+            if b[i] != expected.bytes[i] { return false; }
+            i += 1;
+        }
+        while i < response.len - 2 {
+            let start = i;
+            while i < response.len && token(b[i]) { i += 1; }
+            if i == start || i >= response.len || b[i] != b':' { return false; }
+            if same(b, start, i, b"connection") || same(b, start, i, b"upgrade")
+                || same(b, start, i, b"sec-websocket-accept") || same(b, start, i, b"sec-websocket-protocol")
+                || same(b, start, i, b"sec-websocket-extensions") || same(b, start, i, b"transfer-encoding")
+                || same(b, start, i, b"content-length") { return false; }
+            i += 1;
+            while i < response.len && b[i] != 13 {
+                if (b[i] < 32 && b[i] != 9) || b[i] == 127 { return false; }
+                i += 1;
+            }
+            if i + 1 >= response.len || b[i + 1] != 10 { return false; }
+            i += 2;
+        }
+        i + 2 == response.len && b[i] == 13 && b[i + 1] == 10
+    }
+}

@@ -1,0 +1,82 @@
+//! Optional end-to-end test against trusted loopback PostgreSQL.
+use rokio_postgres::{Client, AsyncMessage};
+use rokio::sync::mpsc;
+use rokio::io::{duplex, AsyncReadExt};
+use raxum::response::sse::Event;
+use raxum_rokio::sse::Sse;
+use raxum_json::JsonData;
+use ravel::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Change { id: u32 }
+
+async fn forward(client: &mut Client, tx: mpsc::Sender<'_, Event, 1>) -> u8 {
+    let mut bytes = [0u8; 64];
+    let mut doc = ravel_json::Document::<8, 64>::new();
+    let mut connection = match client.connection().await { Ok(c) => c, Err(_) => return 10 };
+    let mut index = 0usize;
+    while index < 3 {
+        let message = match connection.next_message().await {
+            core::Option::Some(Ok(AsyncMessage::Notification(n))) => n, _ => return 11,
+        };
+        let len = match message.payload(&mut bytes) { Ok(n) => n, _ => return 12 };
+        let decoded: Result<Change, ravel_json::Error> = ravel_json::from_slice(&bytes, len, &mut doc);
+        let event = match decoded {
+            Ok(change) => match Event::default().event("change").json_data(change) {
+                Ok(e) => e, _ => return 13,
+            },
+            Err(_) => Event::default().event("rejected").data("invalid payload"),
+        };
+        if let Err(_) = tx.send(event).await { return 14; }
+        index += 1;
+    }
+    0
+}
+
+async fn live(port: u16) -> u8 {
+    let mut listener = match Client::connect_loopback(port).await { Ok(c) => c, _ => return 1 };
+    let mut sender = match Client::connect_loopback(port).await { Ok(c) => c, _ => return 2 };
+    if let Err(_) = listener.batch_execute(b"LISTEN raxum_changes").await { return 3; }
+    if let Err(_) = sender.batch_execute(
+        b"NOTIFY raxum_changes, '{\"id\":1}'; NOTIFY raxum_changes, 'bad'; NOTIFY raxum_changes, '{ \"id\": 2 }'"
+    ).await { return 4; }
+    let (io, mut peer) = match duplex(1024) { Ok(pair) => pair, _ => return 5 };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 1>() { Ok(pair) => pair, _ => return 6 };
+    let mut req = raxum::Request::new();
+    match req.push(b"GET / HTTP/1.0\r\n\r\n", 18) { Ok(true) => {}, _ => return 7 }
+    let (rc, sent) = rokio::future::join(forward(&mut listener, tx), Sse::new(rx).reply(io, &req)).await;
+    if rc != 0 { return rc; }
+    if let Err(_) = sent { return 8; }
+    let expected = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: change\ndata: {\"id\":1}\n\nevent: rejected\ndata: invalid payload\n\nevent: change\ndata: {\"id\":2}\n\n";
+    if !verify(&mut peer, expected).await { return 9; }
+    match listener.check_connection().await { Ok(()) => 0, _ => 10 }
+}
+
+async fn verify<const N: usize>(peer: &mut rokio::io::DuplexStream, expected: &[u8; N]) -> bool {
+    let mut buf = [0u8; N];
+    if let Err(_) = peer.read_exact(&mut buf).await { return false; }
+    let mut i = 0usize;
+    while i < N { if expected[i] != buf[i] { return false; } i += 1; }
+    let mut one = [0u8; 1];
+    match peer.read(&mut one).await { Ok(0) => true, _ => false }
+}
+
+fn main() -> u8 {
+    let mut port = 0u32;
+    let mut count = 0usize;
+    loop {
+        let mut b = 0u8;
+        // Read one byte into a live local. An empty input skips live I/O.
+        let n = unsafe { os::read(0, &raw mut b, 1) };
+        if n < 0 { return 15; }
+        if n == 0 || b == 10 { break; }
+        if count >= 5 || b < 48 || b > 57 { return 16; }
+        port = port * 10 + (b - 48) as u32;
+        count += 1;
+    }
+    if count == 0 { return 0; }
+    if port == 0 || port > 65535 { return 17; }
+    match rokio::block_on(rokio::time::timeout(5000, live(port as u16))) {
+        Ok(Ok(rc)) => rc, _ => 18,
+    }
+}

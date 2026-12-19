@@ -1,0 +1,132 @@
+//! Transactional edits on complete buffered messages. Framing fields remain
+//! owned by the parser and transport, including on persistent connections.
+use super::{Request, Status, Param, parse_header, token, same};
+use crate::Response;
+
+#[derive(Drop)]
+pub struct HeaderMapMut<'a> { message: Message<'a> }
+#[derive(Drop)]
+enum Message<'a> { Incoming(&'a mut Request), Outgoing(&'a mut Response) }
+
+impl Request {
+    pub fn headers_mut(&mut self) -> HeaderMapMut<'_> {
+        HeaderMapMut { message: Message::Incoming(self) }
+    }
+}
+
+impl Response {
+    pub fn headers_mut(&mut self) -> HeaderMapMut<'_> {
+        HeaderMapMut { message: Message::Outgoing(self) }
+    }
+
+    fn fields(&self) -> Result<(usize, usize), Status> {
+        if self.len > 2048 || self.len < 16 || !same(&self.bytes, 0, 7, b"HTTP/1.") {
+            return Err(Status::BadRequest);
+        }
+        let mut i = 0usize;
+        while i + 1 < self.len && self.bytes[i] != 13 && self.bytes[i] != 10 { i += 1; }
+        if i + 1 >= self.len || self.bytes[i] != 13 || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
+        i += 2;
+        let start = i;
+        while i + 1 < self.len {
+            if self.bytes[i] == 13 && self.bytes[i+1] == 10 { return Ok((start, i + 2)); }
+            i = match parse_header(&self.bytes, i, self.len) { Ok(h) => h.next, Err(e) => return Err(e) };
+        }
+        Err(Status::BadRequest)
+    }
+
+    pub fn header<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        let (mut i, end) = match self.fields() { Ok(pair) => pair, Err(e) => return Err(e) };
+        while i < end - 2 {
+            let h = match parse_header(&self.bytes, i, end) { Ok(h) => h, Err(e) => return Err(e) };
+            if same(&self.bytes, i, h.colon, name) { return Param::raw(&self.bytes, h.start, h.end); }
+            i = h.next;
+        }
+        Err(Status::BadRequest)
+    }
+}
+
+impl<'a> HeaderMapMut<'a> {
+    pub fn insert<const N: usize, const M: usize>(&mut self, name: &[u8; N], value: &[u8; M])
+        -> Result<bool, Status> { self.edit(name, value, true, true) }
+    pub fn append<const N: usize, const M: usize>(&mut self, name: &[u8; N], value: &[u8; M])
+        -> Result<bool, Status> { self.edit(name, value, false, true) }
+    pub fn remove<const N: usize>(&mut self, name: &[u8; N]) -> Result<bool, Status> {
+        self.edit(name, b"", true, false)
+    }
+
+    fn edit<const N: usize, const M: usize>(&mut self, name: &[u8; N], value: &[u8; M],
+        replace: bool, add: bool) -> Result<bool, Status> {
+        if N == 0 || same(name, 0, N, b"content-length") || same(name, 0, N, b"transfer-encoding")
+            || same(name, 0, N, b"connection") || same(name, 0, N, b"expect")
+            || same(name, 0, N, b"trailer") || same(name, 0, N, b"upgrade") { return Err(Status::BadRequest); }
+        let mut i = 0usize;
+        while i < N { if !token(name[i]) { return Err(Status::BadRequest); } i += 1; }
+        i = 0;
+        while i < M {
+            if (value[i] < 32 && value[i] != 9) || value[i] == 127 { return Err(Status::BadRequest); }
+            i += 1;
+        }
+        match &mut self.message {
+            Message::Incoming(req) => {
+                if !req.complete || req.failed { return Err(Status::BadRequest); }
+                let (end, existed) = match rewrite(&mut req.bytes, &mut req.used, req.headers, req.head,
+                    name, value, replace, add) { Ok(v) => v, Err(e) => return Err(e) };
+                req.head = end;
+                Ok(existed)
+            }
+            Message::Outgoing(res) => {
+                let (start, end) = match res.fields() { Ok(v) => v, Err(e) => return Err(e) };
+                match rewrite(&mut res.bytes, &mut res.len, start, end, name, value, replace, add) {
+                    Ok((_, existed)) => Ok(existed), Err(e) => Err(e),
+                }
+            }
+        }
+    }
+}
+
+fn rewrite<const B: usize, const N: usize, const M: usize>(
+    bytes: &mut [u8; B], used: &mut usize, start: usize, head: usize, name: &[u8; N], value: &[u8; M],
+    replace: bool, add: bool,
+) -> Result<(usize, bool), Status> {
+    if *used > B || head > *used || head > 4096 || head < 2 || start > head - 2 {
+        return Err(Status::BadRequest);
+    }
+    // Build the replacement in scratch space before touching the message.
+    let mut fields = [0u8; 4096];
+    let mut end = start;
+    let mut i = start;
+    let mut existed = false;
+    while i < head - 2 {
+        let h = match parse_header(bytes, i, head - 2) { Ok(v) => v, Err(e) => return Err(e) };
+        if same(bytes, i, h.colon, name) {
+            existed = true;
+            if replace { i = h.next; continue; }
+        }
+        while i < h.next { fields[end] = bytes[i]; i += 1; end += 1; }
+    }
+    if add {
+        if N > 4096 || M > 4096 || end + N + M + 6 > 4096 { return Err(Status::TooLarge); }
+        i = 0;
+        while i < N { fields[end] = name[i]; end += 1; i += 1; }
+        fields[end] = 58; fields[end+1] = 32; end += 2;
+        i = 0;
+        while i < M { fields[end] = value[i]; end += 1; i += 1; }
+        fields[end] = 13; fields[end+1] = 10; end += 2;
+    }
+    fields[end] = 13; fields[end+1] = 10; end += 2;
+    let tail = *used - head;
+    if end > B - tail { return Err(Status::TooLarge); }
+    // Move body and trailers in overlap-safe order.
+    if end > head {
+        i = tail;
+        while i > 0 { i -= 1; bytes[end+i] = bytes[head+i]; }
+    } else if end < head {
+        i = 0;
+        while i < tail { bytes[end+i] = bytes[head+i]; i += 1; }
+    }
+    i = start;
+    while i < end { bytes[i] = fields[i]; i += 1; }
+    *used = end + tail;
+    Ok((end, existed))
+}

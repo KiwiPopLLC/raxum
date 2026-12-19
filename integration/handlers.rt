@@ -1,0 +1,190 @@
+//! Typed endpoints run through Service, including async suspension and rejection.
+use raxum::{Request, Response, Router, Status};
+use raxum::routing::{post, get};
+use raxum::extract::{State, FromRef, FromRequestParts, MatchedPath, Raw, OriginalUri, DefaultBodyLimit};
+use raxum_json::{Form, Query, Path, Json, JsonRejection};
+use ravel::{Serialize, Deserialize};
+use rokio::task::yield_now;
+
+#[derive(Copy, Drop)]
+struct Config { base: u32 }
+
+#[derive(Drop)]
+struct Offset(u32);
+impl FromRef<Config> for Offset {
+    fn from_ref(cfg: &Config) -> Self { Offset(cfg.base) }
+}
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Data { n: u32 }
+
+#[derive(Drop)]
+struct Gate {}
+impl<'a> FromRequestParts<'a> for Gate {
+    type Rejection = u16;
+    fn from_request_parts(req: &'a Request) -> Result<Self, u16> {
+        match req.header(b"x-pass") { Ok(_) => Ok(Gate {}), _ => Err(401) }
+    }
+}
+
+async fn create(gate: Gate, offset: State<Offset>, id: Path<u32>, q: Query<Data>, data: Json<Data>)
+    -> (u16, Json<Data>) {
+    yield_now().await;
+    (201, Json(Data { n: offset.0.0 + id.0 + q.0.n + data.0.n }))
+}
+
+async fn inspect(uri: OriginalUri<'_>, matched: MatchedPath, data: Raw<'_>) -> u16 {
+    yield_now().await;
+    if !matched.as_str().is(b"/api/read") || uri.0.len() != 11 { return 500; }
+    if data.len() == 3 { 202 } else { 400 }
+}
+
+async fn home() -> [u8; 2] { *b"ok" }
+
+async fn maybe(v: core::Option<Json<Data>>) -> u16 {
+    match v { core::Option::None => 204, core::Option::Some(_) => 201 }
+}
+
+async fn caught(v: Result<Json<Data>, JsonRejection>) -> u16 {
+    match v { Err(_) => 409, Ok(_) => 201 }
+}
+
+async fn submit(cfg: State<Config>, data: Form<Data>) -> Form<Data> {
+    Form(Data { n: data.0.n + cfg.0.base })
+}
+
+async fn optional_id(id: core::Option<Path<u8>>) -> u16 {
+    match id { core::Option::None => 204, core::Option::Some(Path(7)) => 201, _ => 404 }
+}
+async fn catch_path(id: Result<Path<u8>, raxum_json::PathRejection>) -> u16 {
+    match id { Err(_) => 409, Ok(_) => 200 }
+}
+
+async fn read(id: Path<u32>) -> Json<Data> { Json(Data { n: id.0 }) }
+
+async fn search(q: Query<Data>) -> Result<Json<Data>, Status> {
+    if q.0.n == 0 { Err(Status::BadRequest) } else { Ok(Json(q.0)) }
+}
+
+raxum::handlers! {
+    dispatch(Config) {
+        1 => create(gate, state, id, query, data),
+        2 => inspect(uri, template, body),
+        3 => home(),
+        4 => maybe(value),
+        5 => caught(value),
+        6 => submit(state, form),
+        7 => read(id),
+        8 => search(query),
+        9 => optional_id(id),
+        10 => catch_path(id),
+    }
+}
+
+fn routes() -> Router {
+    let api = Router::new()
+        .route(b"/items/{id}", get(7).post(1))
+        .route(b"/read", post(2).layer(DefaultBodyLimit::max(3)))
+        .route(b"/maybe", post(4))
+        .route(b"/caught", post(5))
+        .route(b"/submit", post(6))
+        .route(b"/optional", get(9))
+        .route(b"/optional/{id}", get(9))
+        .route(b"/catch/{id}", get(10))
+        .route(b"/search", get(8));
+    Router::new().route(b"/", get(3)).nest(b"/api", api)
+}
+
+async fn invoke<const N: usize>(wire: &[u8; N]) -> Response {
+    let mut req = Request::new();
+    match req.push(wire, N) { Ok(true) => {}, _ => return Response::error(Status::Internal) }
+    let service = routes().with_state(Config { base: 10 }).handler(dispatch);
+    service.call(req).await
+}
+
+async fn check<const N: usize, const M: usize>(wire: &[u8; N], code: u16, tail: &[u8; M]) -> bool {
+    let r = invoke(wire).await;
+    if r.len < 12 || r.len < M { return false; }
+    let actual = (r.bytes[9] as u16 - 48) * 100 + (r.bytes[10] as u16 - 48) * 10 + r.bytes[11] as u16 - 48;
+    if actual != code { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if r.bytes[r.len - M + i] != tail[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+async fn checks() -> u8 {
+    if !check(b"GET /api/optional HTTP/1.1\r\n\r\n", 204, b"").await { return 31; }
+    if !check(b"GET /api/optional/7 HTTP/1.1\r\n\r\n", 201, b"").await { return 32; }
+    if !check(b"GET /api/optional/256 HTTP/1.1\r\n\r\n", 400, b"Invalid URL: Cannot parse `256` to a `u8`").await { return 33; }
+    if !check(b"GET /api/catch/256 HTTP/1.1\r\n\r\n", 409, b"").await { return 34; }
+    if !check(b"GET /api/catch/3 HTTP/1.1\r\n\r\n", 200, b"").await { return 35; }
+    let rc = boundary().await; if rc != 0 { return rc; }
+    if !check(b"GET / HTTP/1.1\r\n\r\n", 200, b"\r\n\r\nok").await { return 1; }
+    if !check(b"HEAD / HTTP/1.1\r\n\r\n", 200, b"\r\n\r\n").await { return 2; }
+    if !check(b"GET /api/items/3 HTTP/1.1\r\n\r\n", 200, b"{\"n\":3}").await { return 3; }
+    if !check(b"POST /api/items/3?n=2 HTTP/1.1\r\nX-Pass: yes\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"n\":5}", 201, b"{\"n\":20}").await { return 4; }
+    if !check(b"POST /api/items/bad?n=z HTTP/1.1\r\n\r\n", 401, b"").await { return 5; }
+    if !check(b"POST /api/items/3?n=z HTTP/1.1\r\nX-Pass: 1\r\n\r\n", 400, b"n: invalid digit found in string").await { return 6; }
+    if !check(b"POST /api/items/3?n=2 HTTP/1.1\r\nX-Pass: 1\r\n\r\n", 415, b"").await { return 7; }
+    if !check(b"POST /api/read?x HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc", 202, b"").await { return 8; }
+    if !check(b"POST /api/read?x HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd", 413, b"").await { return 9; }
+    if !check(b"POST /api/maybe HTTP/1.1\r\n\r\n", 204, b"").await { return 10; }
+    if !check(b"POST /api/caught HTTP/1.1\r\n\r\n", 409, b"").await { return 11; }
+    if !check(b"POST /api/submit HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nn=7", 200, b"n=17").await { return 12; }
+    if !check(b"GET /api/search?n=4 HTTP/1.1\r\n\r\n", 200, b"{\"n\":4}").await { return 13; }
+    if !check(b"GET /api/search?n=0 HTTP/1.1\r\n\r\n", 400, b"").await { return 14; }
+    if !check(b"GET /api/read HTTP/1.1\r\n\r\n", 405, b"").await { return 15; }
+    if !check(b"GET /missing HTTP/1.1\r\n\r\n", 404, b"").await { return 16; }
+    0
+}
+
+fn main() -> u8 { match rokio::block_on(checks()) { Ok(n) => n, _ => 17 } }
+
+async fn many(
+    a: State<Config>, b: State<Config>, c: State<Config>, d: State<Config>,
+    e: State<Config>, f: State<Config>, g: State<Config>, h: State<Config>,
+    i: State<Config>, j: State<Config>, k: State<Config>, l: State<Config>,
+    m: State<Config>, n: State<Config>, o: State<Config>, p: State<Config>,
+) -> u16 {
+    let value = a.0.base + b.0.base + c.0.base + d.0.base + e.0.base + f.0.base + g.0.base + h.0.base
+        + i.0.base + j.0.base + k.0.base + l.0.base + m.0.base + n.0.base + o.0.base + p.0.base;
+    if value == 160 { 204 } else { 500 }
+}
+
+async fn delayed(uri: OriginalUri<'_>, raw: Raw<'_>) -> u16 {
+    rokio::time::sleep(1000).await;
+    if uri.0.is(b"/") && raw.len() == 0 { 200 } else { 500 }
+}
+
+async fn forward(req: Request, next: raxum::middleware::Next) -> Response {
+    yield_now().await;
+    next.run(req).await
+}
+
+raxum::handlers! {
+    extra(Config) {
+        1 => many(s, s, s, s, s, s, s, s, s, s, s, s, s, s, s, s),
+        2 => delayed(uri, bytes),
+    }
+}
+
+async fn boundary() -> u8 {
+    let svc = Router::new().route(b"/", get(1).post(2)).with_state(Config { base: 10 })
+        .handler(extra).layer(raxum::from_fn!(forward));
+    let mut req = Request::new();
+    match req.push(b"GET / HTTP/1.1\r\n\r\n", 18) { Ok(true) => {}, _ => return 18 }
+    let res = svc.call(req).await;
+    if res.len < 12 || res.bytes[9] != 50 || res.bytes[11] != 52 { return 19; }
+    let (tx, rx) = match rokio::sync::oneshot::owned_channel::<u8>() {
+        Ok(v) => v, _ => return 20,
+    };
+    let mut req = Request::new();
+    match req.push(b"POST / HTTP/1.1\r\n\r\n", 19) { Ok(true) => {}, _ => return 21 }
+    if let Err(_) = req.extensions_mut().insert(rx) { return 22; }
+    if let Ok(_) = rokio::time::timeout(5, svc.call(req)).await { return 23; }
+    if !tx.is_closed() { return 24; }
+    0
+}

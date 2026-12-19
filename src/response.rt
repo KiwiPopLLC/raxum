@@ -2,7 +2,11 @@
 use crate::http::{Request, Status, Method, same, token};
 
 #[derive(Drop)]
-pub struct Response { pub bytes: [u8; 2048], pub len: usize }
+pub struct Response {
+    pub bytes: [u8; 2048],
+    pub len: usize,
+    extensions: crate::http::Extensions,
+}
 
 pub trait IntoResponse { fn into_response(self) -> Response; }
 
@@ -13,9 +17,43 @@ impl IntoResponse for Status { fn into_response(self) -> Response { Response::er
 pub struct Builder { out: Response, valid: bool, status: u16 }
 
 impl Response {
-    fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
+    /// Adapt only a framed HTTP/1.1 status line. HTTP/1.0 replies always close.
+    pub fn use_http_10(&mut self) {
+        if self.len >= 9 && same(&self.bytes, 0, 9, b"HTTP/1.1 ") { self.bytes[7] = b'0'; }
+    }
 
-    fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
+    fn status_line(&mut self, code: u16) {
+        self.literal(b"HTTP/1.1 ");
+        self.decimal(code as usize);
+        match code {
+            200 => self.literal(b" OK"),
+            201 => self.literal(b" Created"),
+            202 => self.literal(b" Accepted"),
+            204 => self.literal(b" No Content"),
+            303 => self.literal(b" See Other"),
+            307 => self.literal(b" Temporary Redirect"),
+            308 => self.literal(b" Permanent Redirect"),
+            400 => self.literal(b" Bad Request"),
+            404 => self.literal(b" Not Found"),
+            405 => self.literal(b" Method Not Allowed"),
+            413 => self.literal(b" Content Too Large"),
+            415 => self.literal(b" Unsupported Media Type"),
+            417 => self.literal(b" Expectation Failed"),
+            422 => self.literal(b" Unprocessable Entity"),
+            431 => self.literal(b" Request Header Fields Too Large"),
+            500 => self.literal(b" Internal Server Error"),
+            _ => self.literal(b" "),
+        }
+    }
+
+    pub(crate) fn empty() -> Response {
+        Response { bytes: [0u8; 2048], len: 0, extensions: crate::http::Extensions::new() }
+    }
+
+    pub fn extensions(&self) -> &crate::http::Extensions { &self.extensions }
+    pub fn extensions_mut(&mut self) -> &mut crate::http::Extensions { &mut self.extensions }
+
+    pub(crate) fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
         if count > N || count > 2048 - self.len { return false; }
         let mut i = 0usize;
         while i < count {
@@ -26,7 +64,7 @@ impl Response {
         true
     }
 
-    fn literal<const N: usize>(&mut self, data: &[u8; N]) { self.append(data, N); }
+    pub(crate) fn literal<const N: usize>(&mut self, data: &[u8; N]) { self.append(data, N); }
 
     fn decimal(&mut self, n: usize) {
         if n >= 10 { self.decimal(n / 10); }
@@ -52,6 +90,8 @@ impl Response {
                 if mask & 32 != 0 { if mask & 31 != 0 { out.literal(b", "); } out.literal(b"DELETE"); }
                 if mask & 64 != 0 { if mask & 63 != 0 { out.literal(b", "); } out.literal(b"OPTIONS"); }
                 if mask & 128 != 0 { if mask & 127 != 0 { out.literal(b", "); } out.literal(b"TRACE"); }
+                if mask & 512 != 0 { if mask & 255 != 0 { out.literal(b", "); } out.literal(b"CONNECT"); }
+                if mask & 1024 != 0 { if mask & 767 != 0 { out.literal(b", "); } out.literal(b"QUERY"); }
             }
             Status::TooLarge => out.literal(b"431 Request Header Fields Too Large"),
             Status::PayloadTooLarge => out.literal(b"413 Content Too Large"),
@@ -121,18 +161,7 @@ impl Builder {
             return Response::error(Status::Internal);
         }
         let mut out = Response::empty();
-        out.literal(b"HTTP/1.1 ");
-        out.decimal(self.status as usize);
-        match self.status {
-            200 => out.literal(b" OK"),
-            201 => out.literal(b" Created"),
-            202 => out.literal(b" Accepted"),
-            204 => out.literal(b" No Content"),
-            303 => out.literal(b" See Other"),
-            307 => out.literal(b" Temporary Redirect"),
-            308 => out.literal(b" Permanent Redirect"),
-            _ => out.literal(b" "),
-        }
+        out.status_line(self.status);
         out.literal(b"\r\nConnection: close\r\n");
         if self.status == 204 || self.status == 304 {
             if n != 0 { return Response::error(Status::Internal); }
@@ -162,3 +191,261 @@ impl Redirect {
         Response::builder().status(308).header(b"Location", location).body(b"", 0)
     }
 }
+
+impl IntoResponse for () {
+    fn into_response(self) -> Response { Response::builder().body(b"", 0) }
+}
+
+impl<T: IntoResponse + Drop, E: IntoResponse + Drop> IntoResponse for Result<T, E> {
+    fn into_response(self) -> Response {
+        match self { Ok(body) => body.into_response(), Err(error) => error.into_response() }
+    }
+}
+
+impl<const N: usize> IntoResponse for [u8; N] {
+    fn into_response(self) -> Response {
+        Response::builder().header(b"Content-Type", b"application/octet-stream").body(&self, N)
+    }
+}
+
+impl<'a, const N: usize> IntoResponse for &'a [u8; N] {
+    fn into_response(self) -> Response {
+        Response::builder().header(b"Content-Type", b"application/octet-stream").body(self, N)
+    }
+}
+
+#[derive(Drop)]
+pub struct Html<'a, const N: usize> { pub body: &'a [u8; N] }
+
+impl<'a, const N: usize> IntoResponse for Html<'a, N> {
+    fn into_response(self) -> Response { Response::html(self.body, N) }
+}
+
+impl Response {
+    /// Remove the builder's close directive only for a self-delimited reply.
+    /// On failure the caller must close the connection after writing.
+    pub fn enable_keep_alive(&mut self, method: u8) -> bool {
+        if self.len > 2048 || self.len < 16 || !same(&self.bytes, 0, 9, b"HTTP/1.1 ") {
+            return false;
+        }
+        let no_body = same(&self.bytes, 9, 12, b"204") || same(&self.bytes, 9, 12, b"304");
+        let mut at = 0usize;
+        let mut close = 0usize;
+        let mut length = 0usize;
+        let mut framed = false;
+        while at + 1 < self.len {
+            let mut end = at;
+            while end < self.len && self.bytes[end] != 13 && self.bytes[end] != 10 { end += 1; }
+            if end + 1 >= self.len || self.bytes[end] != 13 || self.bytes[end + 1] != 10 { return false; }
+            if at == end {
+                let body = self.len - end - 2;
+                if close == 0 || (!framed && !no_body) { return false; }
+                if method == Method::HEAD || no_body {
+                    if body != 0 { return false; }
+                } else if body != length { return false; }
+                // The exact line "Connection: close\r\n" occupies 19 bytes.
+                let mut i = close;
+                while i + 19 < self.len { self.bytes[i] = self.bytes[i + 19]; i += 1; }
+                self.len = i;
+                return true;
+            }
+            if at > 0 {
+                let mut colon = at;
+                while colon < end && token(self.bytes[colon]) { colon += 1; }
+                if colon == at || colon == end || self.bytes[colon] != 58 { return false; }
+                if same(&self.bytes, at, colon, b"Connection") {
+                    if close != 0 || !same(&self.bytes, at, end, b"Connection: close") { return false; }
+                    close = at;
+                } else if same(&self.bytes, at, colon, b"Content-Length") {
+                    if framed || colon + 2 >= end || self.bytes[colon + 1] != 32 { return false; }
+                    let mut i = colon + 2;
+                    while i < end {
+                        let b = self.bytes[i];
+                        if b < 48 || b > 57 { return false; }
+                        length = length * 10 + (b - 48) as usize;
+                        if length > 2048 { return false; }
+                        i += 1;
+                    }
+                    framed = true;
+                } else if same(&self.bytes, at, colon, b"Transfer-Encoding") { return false; }
+            }
+            at = end + 2;
+        }
+        false
+    }
+}
+
+/// Apply metadata to an already converted response.
+pub trait IntoResponseParts {
+    fn into_response_parts(self, response: Response) -> Response;
+}
+
+impl IntoResponseParts for () {
+    fn into_response_parts(self, response: Response) -> Response { response }
+}
+
+impl<T: IntoResponseParts + Drop> IntoResponseParts for core::Option<T> {
+    fn into_response_parts(self, response: Response) -> Response {
+        match self { core::Option::Some(v) => v.into_response_parts(response), core::Option::None => response }
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct ForceStatusCode(pub u16);
+
+impl IntoResponseParts for u16 {
+    fn into_response_parts(self, response: Response) -> Response {
+        // Preserve 500 unless the caller explicitly forces replacement.
+        if response.len >= 12 && same(&response.bytes, 9, 12, b"500") { return response; }
+        response.change_status(self)
+    }
+}
+
+impl IntoResponseParts for ForceStatusCode {
+    fn into_response_parts(self, response: Response) -> Response { response.change_status(self.0) }
+}
+
+impl IntoResponse for u16 {
+    fn into_response(self) -> Response { Response::builder().status(self).body(b"", 0) }
+}
+
+impl<R: IntoResponse + Drop> IntoResponse for (R,) {
+    fn into_response(self) -> Response { self.0.into_response() }
+}
+
+impl<A: IntoResponseParts + Drop, R: IntoResponse + Drop> IntoResponse for (A, R) {
+    fn into_response(self) -> Response { self.0.into_response_parts(self.1.into_response()) }
+}
+
+// Convert the body once, then apply parts in declaration order. In
+// particular, replacing and appending headers are not commutative.
+macro_rules! response_tuple {
+    ($($ty:ident $binding:ident),+) => {
+        impl<$($ty: IntoResponseParts + Drop,)+ R: IntoResponse + Drop> IntoResponse for ($($ty,)+ R) {
+            fn into_response(self) -> Response {
+                let ($($binding,)+ body) = self;
+                let mut response = body.into_response();
+                $(response = $binding.into_response_parts(response);)+
+                response
+            }
+        }
+    };
+}
+response_tuple!(A a, B b);
+response_tuple!(A a, B b, C c);
+response_tuple!(A a, B b, C c, D d);
+response_tuple!(A a, B b, C c, D d, E e);
+response_tuple!(A a, B b, C c, D d, E e, F f);
+response_tuple!(A a, B b, C c, D d, E e, F f, G g);
+response_tuple!(A a, B b, C c, D d, E e, F f, G g, H h);
+
+#[derive(Drop)]
+pub struct AppendHeaders<I>(pub I);
+
+type Headers<'a, const K: usize, const V: usize, const N: usize> = [(&'a [u8; K], &'a [u8; V]); N];
+
+fn headers<'a, const K: usize, const V: usize, const N: usize>(
+    values: Headers<'a, K, V, N>, mut response: Response, append: bool,
+) -> Response {
+    let mut i = 0usize;
+    while i < N {
+        let (name, value) = values[i];
+        let header = Response::builder().header(name, value);
+        if !header.valid { return Response::error(Status::Internal); }
+        response = response.apply_header(name, &header.out, append);
+        i += 1;
+    }
+    response
+}
+
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for Headers<'a, K, V, N> {
+    fn into_response_parts(self, response: Response) -> Response { headers(self, response, false) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponse for Headers<'a, K, V, N> {
+    fn into_response(self) -> Response { self.into_response_parts(().into_response()) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for AppendHeaders<Headers<'a, K, V, N>> {
+    fn into_response_parts(self, response: Response) -> Response { headers(self.0, response, true) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponse for AppendHeaders<Headers<'a, K, V, N>> {
+    fn into_response(self) -> Response { self.into_response_parts(().into_response()) }
+}
+
+impl Response {
+    fn line_end(&self, start: usize) -> usize {
+        let mut i = start;
+        while i + 1 < self.len && i + 1 < 2048 {
+            if self.bytes[i] == 13 && self.bytes[i + 1] == 10 { return i; }
+            i += 1;
+        }
+        2048
+    }
+
+    fn append_range(&mut self, source: &Response, start: usize, end: usize) -> bool {
+        if start > end || end > source.len || end > 2048 || end - start > 2048 - self.len { return false; }
+        let mut i = start;
+        while i < end { self.bytes[self.len] = source.bytes[i]; self.len += 1; i += 1; }
+        true
+    }
+
+    fn apply_header<const N: usize>(self, name: &[u8; N], header: &Response, append: bool) -> Response {
+        let mut out = Response::empty();
+        let mut at = self.line_end(0) + 2;
+        if !out.append_range(&self, 0, at) { return Response::error(Status::Internal); }
+        loop {
+            let end = self.line_end(at);
+            if end == 2048 { return Response::error(Status::Internal); }
+            if end == at {
+                if !out.append_range(header, 0, header.len) || !out.append_range(&self, at, self.len) {
+                    return Response::error(Status::Internal);
+                }
+                out.extensions = self.extensions;
+                return out;
+            }
+            let mut colon = at;
+            while colon < end && self.bytes[colon] != 58 { colon += 1; }
+            if (append || !same(&self.bytes, at, colon, name)) && !out.append_range(&self, at, end + 2) {
+                return Response::error(Status::Internal);
+            }
+            at = end + 2;
+        }
+    }
+
+    fn change_status(self, code: u16) -> Response {
+        let end = self.line_end(0);
+        if code < 200 || code > 599 || end < 12 || end == 2048 { return Response::error(Status::Internal); }
+        // An overridden upgrade status must discard the handoff and
+        // its protocol headers. The replacement is ordinary HTTP.
+        if same(&self.bytes, 9, 12, b"101") {
+            return Response::builder().status(code).body(b"", 0);
+        }
+        let mut out = Response::empty();
+        out.status_line(code);
+        if code == 204 || code == 304 {
+            // Neither a body nor Content-Length belongs on this wire response.
+            out.literal(b"\r\n");
+            let mut at = end + 2;
+            loop {
+                let next = self.line_end(at);
+                if next == 2048 { return Response::error(Status::Internal); }
+                if next == at {
+                    if !out.append(b"\r\n", 2) { return Response::error(Status::Internal); }
+                    return out;
+                }
+                if !same(&self.bytes, at, at + 15, b"Content-Length:") && !out.append_range(&self, at, next + 2) {
+                    return Response::error(Status::Internal);
+                }
+                at = next + 2;
+            }
+        }
+        if same(&self.bytes, 9, 12, b"204") || same(&self.bytes, 9, 12, b"304") {
+            out.literal(b"\r\nContent-Length: 0");
+        }
+        if !out.append_range(&self, end, self.len) { return Response::error(Status::Internal); }
+        out.extensions = self.extensions;
+        out
+    }
+}
+
+pub mod sse;
+pub use sse::Sse;

@@ -1,10 +1,25 @@
-//! One HTTP/1.x request per connection. Only explicit-length bodies are accepted.
+//! Incremental HTTP/1.x requests with fixed-length and chunked bodies.
+pub use crate::extensions::Extensions;
+mod headers;
+pub use headers::HeaderMapMut;
 use crate::extract::Param;
 
 #[derive(Drop)]
 pub enum Status {
     BadRequest, NotFound, MethodNotAllowed, Allow(u16), TooLarge, PayloadTooLarge,
     UnsupportedMediaType, ExpectationFailed, UnprocessableEntity, Internal,
+}
+
+impl Status {
+    pub fn as_u16(&self) -> u16 {
+        match self {
+            Status::BadRequest => 400, Status::NotFound => 404,
+            Status::MethodNotAllowed | Status::Allow(_) => 405,
+            Status::PayloadTooLarge => 413, Status::UnsupportedMediaType => 415,
+            Status::ExpectationFailed => 417, Status::UnprocessableEntity => 422,
+            Status::TooLarge => 431, Status::Internal => 500,
+        }
+    }
 }
 
 pub struct Method {}
@@ -18,18 +33,35 @@ impl Method {
     pub const OPTIONS: u8 = 6;
     pub const TRACE: u8 = 7;
     pub const OTHER: u8 = 8;
+    pub const CONNECT: u8 = 9;
+    pub const QUERY: u8 = 10;
+}
+
+#[derive(Drop)]
+enum Chunk {
+    Size(usize, usize), Extension(usize, bool), SizeLf(usize),
+    Data(usize), DataCr, DataLf, TrailerStart, Trailer(usize), TrailerLf(usize), EndLf,
 }
 
 #[derive(Drop)]
 pub struct Request {
+    values: Extensions,
+    pub(crate) route: crate::routing::RouteInfo,
+    persistent: bool,
+    websocket: bool,
+    send_continue: bool,
+    chunked: bool,
+    chunk: Chunk,
+    extensions: usize,
     pub(crate) bytes: [u8; 8192],
     used: usize,
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) uri_end: usize,
-    headers: usize,
+    pub(crate) headers: usize,
     pub(crate) head: usize,
     pub(crate) body_len: usize,
+    pub(crate) body_limit: usize,
     method: u8,
     pub(crate) complete: bool,
     failed: bool,
@@ -56,21 +88,81 @@ pub(crate) fn same<const N: usize, const M: usize>(data: &[u8; N], start: usize,
     true
 }
 
-struct Header { colon: usize, start: usize, end: usize, next: usize }
+#[derive(Drop)]
+pub(crate) struct Header { pub(crate) colon: usize, pub(crate) start: usize, pub(crate) end: usize, pub(crate) next: usize }
 
 impl Request {
+    pub fn extensions(&self) -> &Extensions { &self.values }
+    pub fn extensions_mut(&mut self) -> &mut Extensions { &mut self.values }
     pub fn new() -> Request {
         Request {
+            values: Extensions::new(), route: crate::routing::RouteInfo::empty(),
+            persistent: false, websocket: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
-            body_len: 0, method: Method::OTHER, complete: false, failed: false,
+            body_len: 0, body_limit: 4096, method: Method::OTHER, complete: false, failed: false,
         }
     }
 
     /// Feed a checked prefix. A parse error permanently invalidates this request.
     pub fn push<const N: usize>(&mut self, chunk: &[u8; N], n: usize) -> Result<bool, Status> {
-        if self.failed || n > N { self.failed = true; return Err(Status::BadRequest); }
-        let mut i = 0usize;
+        match self.push_from(chunk, 0, n) {
+            Ok(_) => Ok(self.complete),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool { self.complete && !self.failed }
+    /// Consume the optional interim reply once per validated request head.
+    pub fn take_continue(&mut self) -> bool {
+        if self.failed || self.head == 0 || !self.send_continue { return false; }
+        self.send_continue = false;
+        self.chunked || self.body_len > 0
+    }
+
+    pub fn is_http_10(&self) -> bool {
+        self.is_complete() && self.matches(self.uri_end, b" HTTP/1.0\r\n")
+    }
+
+    /// Fast hint only. The WebSocket extractor validates the whole handshake.
+    pub fn requests_websocket(&self) -> bool { self.is_complete() && self.websocket }
+
+    pub fn keep_alive(&self) -> bool { self.is_complete() && self.persistent }
+
+    /// Feed chunk[start..n] and return the first byte not used by this request.
+    pub fn push_from<const N: usize>(&mut self, chunk: &[u8; N], start: usize, n: usize)
+        -> Result<usize, Status> {
+        self.feed(chunk, start, n, 4096, false)
+    }
+
+    fn feed<const N: usize>(&mut self, chunk: &[u8; N], start: usize, n: usize,
+        limit: usize, streaming: bool) -> Result<usize, Status> {
+        if self.failed || start > n || n > N {
+            self.failed = true;
+            self.complete = false;
+            return Err(Status::BadRequest);
+        }
+        let reading_head = self.head == 0;
+        let mut i = start;
         while i < n && !self.complete {
+            if streaming && self.head != 0 {
+                // Hand the validated head to the caller before body data.
+                // Never mix the last window of payload with trailer lines.
+                if reading_head { break; }
+                if self.chunked {
+                    if self.body_len == 1024 { break; }
+                    if self.body_len != 0 {
+                        if let Chunk::TrailerStart = &self.chunk { break; }
+                    }
+                } else if self.used - self.head == 1024 { break; }
+            }
+            if self.chunked {
+                if let Err(status) = self.consume_chunk(chunk[i], limit) {
+                    self.failed = true;
+                    return Err(status);
+                }
+                i += 1;
+                continue;
+            }
             if self.head == 0 && self.used == 4096 {
                 self.failed = true;
                 return Err(Status::TooLarge);
@@ -80,15 +172,15 @@ impl Request {
             let k = self.used;
             if self.head == 0 && k >= 4 && self.matches(k - 4, b"\r\n\r\n") {
                 self.head = k;
-                if let Err(status) = self.parse_head() {
+                if let Err(status) = self.parse_head(limit) {
                     self.failed = true;
                     return Err(status);
                 }
             }
-            self.complete = self.head != 0 && k == self.head + self.body_len;
+            self.complete = !self.chunked && self.head != 0 && k - self.head == self.body_len;
             i += 1;
         }
-        Ok(self.complete)
+        Ok(i)
     }
 
     pub(crate) fn matches<const N: usize>(&self, start: usize, value: &[u8; N]) -> bool {
@@ -101,26 +193,11 @@ impl Request {
         true
     }
 
-    fn header_at(&self, from: usize) -> Result<Header, Status> {
-        let mut i = from;
-        while i < self.head && token(self.bytes[i]) { i += 1; }
-        if i == from || i >= self.head || self.bytes[i] != 58 { return Err(Status::BadRequest); }
-        let colon = i;
-        i += 1;
-        while i < self.head && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
-        let start = i;
-        let mut end = start;
-        while i < self.head && self.bytes[i] != 13 {
-            let b = self.bytes[i];
-            if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
-            i += 1;
-            if b != 32 && b != 9 { end = i; }
-        }
-        if i + 1 >= self.head || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
-        Ok(Header { colon, start, end, next: i + 2 })
+    pub(crate) fn header_at(&self, from: usize, limit: usize) -> Result<Header, Status> {
+        parse_header(&self.bytes, from, limit)
     }
 
-    fn parse_head(&mut self) -> Result<(), Status> {
+    fn parse_head(&mut self, limit: usize) -> Result<(), Status> {
         let mut i = 0usize;
         while i < self.head && token(self.bytes[i]) { i += 1; }
         if i == 0 || i >= self.head || self.bytes[i] != 32 { return Err(Status::BadRequest); }
@@ -132,6 +209,8 @@ impl Request {
             else if self.matches(0, b"DELETE ") { Method::DELETE }
             else if self.matches(0, b"OPTIONS ") { Method::OPTIONS }
             else if self.matches(0, b"TRACE ") { Method::TRACE }
+            else if self.matches(0, b"CONNECT ") { Method::CONNECT }
+            else if self.matches(0, b"QUERY ") { Method::QUERY }
             else { Method::OTHER };
         i += 1;
         if i >= self.head || self.bytes[i] != b'/' { return Err(Status::BadRequest); }
@@ -147,31 +226,57 @@ impl Request {
         if !self.matches(i, b" HTTP/1.1\r\n") && !self.matches(i, b" HTTP/1.0\r\n") {
             return Err(Status::BadRequest);
         }
+        self.persistent = self.matches(i, b" HTTP/1.1\r\n") && self.method != Method::CONNECT;
         i += 11;
         self.headers = i;
         let mut length = false;
+        let mut upgrade = false;
+        let mut websocket = false;
         let mut host = false;
         let mut content_type = false;
         while i < self.head - 2 {
-            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+            let h = match self.header_at(i, self.head) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, b"Content-Length") {
-                if length || h.start == h.end { return Err(Status::BadRequest); }
+                if length || self.chunked || h.start == h.end { return Err(Status::BadRequest); }
                 length = true;
                 let mut j = h.start;
                 while j < h.end {
                     let b = self.bytes[j];
                     if b < 48 || b > 57 { return Err(Status::BadRequest); }
-                    self.body_len = self.body_len * 10 + (b - 48) as usize;
-                    if self.body_len > 4096 { return Err(Status::PayloadTooLarge); }
+                    let digit = (b - 48) as usize;
+                    if digit > limit || self.body_len > (limit - digit) / 10 {
+                        return Err(Status::PayloadTooLarge);
+                    }
+                    self.body_len = self.body_len * 10 + digit;
                     j += 1;
                 }
             } else if same(&self.bytes, i, h.colon, b"Content-Type") {
                 if content_type { return Err(Status::BadRequest); }
                 content_type = true;
             } else if same(&self.bytes, i, h.colon, b"Transfer-Encoding") {
-                return Err(Status::BadRequest);
+                if length || self.chunked || !self.matches(self.uri_end, b" HTTP/1.1\r\n")
+                    || !same(&self.bytes, h.start, h.end, b"chunked") {
+                    return Err(Status::BadRequest);
+                }
+                self.chunked = true;
+            } else if same(&self.bytes, i, h.colon, b"Connection") {
+                // A close token in any field wins, even across repeated fields.
+                let mut j = h.start;
+                while j < h.end {
+                    while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
+                    let start = j;
+                    while j < h.end && token(self.bytes[j]) { j += 1; }
+                    if same(&self.bytes, start, j, b"close") { self.persistent = false; }
+                    if same(&self.bytes, start, j, b"upgrade") { upgrade = true; }
+                    while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
+                    if j < h.end && self.bytes[j] != 44 { return Err(Status::BadRequest); }
+                    j += 1;
+                }
+            } else if same(&self.bytes, i, h.colon, b"Upgrade") {
+                websocket = same(&self.bytes, h.start, h.end, b"websocket");
             } else if same(&self.bytes, i, h.colon, b"Expect") {
-                return Err(Status::ExpectationFailed);
+                self.send_continue = self.matches(self.uri_end, b" HTTP/1.1\r\n")
+                    && same(&self.bytes, h.start, h.end, b"100-continue");
             } else if same(&self.bytes, i, h.colon, b"Host") {
                 if host || h.start == h.end { return Err(Status::BadRequest); }
                 host = true;
@@ -179,6 +284,10 @@ impl Request {
             i = h.next;
         }
         if i != self.head - 2 { return Err(Status::BadRequest); }
+        // A declined WebSocket handshake is an ordinary HTTP response.
+        // Only the serving transport can commit an accepted upgrade.
+        self.websocket = upgrade && websocket;
+        if upgrade && !websocket { self.persistent = false; }
         Ok(())
     }
 
@@ -186,9 +295,18 @@ impl Request {
 
     pub fn header<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
         if !self.complete { return Err(Status::BadRequest); }
-        let mut i = self.headers;
-        while i < self.head - 2 {
-            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+        self.lookup(self.headers, self.head - 2, name)
+    }
+
+    /// Trailers never participate in routing or request header lookup.
+    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        self.lookup(self.head + self.body_len, self.used, name)
+    }
+
+    fn lookup<const N: usize>(&self, mut i: usize, limit: usize, name: &[u8; N]) -> Result<Param, Status> {
+        while i < limit {
+            let h = match self.header_at(i, limit) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, name) {
                 return Param::raw(&self.bytes, h.start, h.end);
             }
@@ -197,11 +315,151 @@ impl Request {
         Err(Status::BadRequest)
     }
 
-    pub fn body<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+    pub(crate) fn check_body_limit(&self) -> Result<(), Status> {
         if !self.complete { return Err(Status::BadRequest); }
+        if self.body_len > self.body_limit { return Err(Status::PayloadTooLarge); }
+        Ok(())
+    }
+
+    pub fn body<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+        if let Err(e) = self.check_body_limit() { return Err(e); }
         if self.body_len > N { return Err(Status::PayloadTooLarge); }
         let mut i = 0usize;
         while i < self.body_len { out[i] = self.bytes[self.head + i]; i += 1; }
         Ok(self.body_len)
+    }
+}
+
+impl Request {
+    fn trailer_byte(&mut self, b: u8) -> Result<(), Status> {
+        if self.used == 8192 || self.used - self.head - self.body_len >= 4096 {
+            return Err(Status::TooLarge);
+        }
+        self.bytes[self.used] = b;
+        self.used += 1;
+        Ok(())
+    }
+
+    // Decode in place. Trailer fields follow the decoded body in storage.
+    fn consume_chunk(&mut self, b: u8, limit: usize) -> Result<(), Status> {
+        self.chunk = match self.chunk {
+            Chunk::Size(n, digits) => {
+                if b == 13 && digits != 0 {
+                    Chunk::SizeLf(n)
+                } else if digits != 0 && (b == 59 || b == 32 || b == 9) {
+                    if self.extensions == 4096 { return Err(Status::TooLarge); }
+                    self.extensions += 1;
+                    Chunk::Extension(n, b == 59)
+                } else {
+                    if digits == 16 { return Err(Status::BadRequest); }
+                    let c = lower(b);
+                    let digit = if c >= 48 && c <= 57 { c - 48 }
+                        else if c >= 97 && c <= 102 { c - 87 }
+                        else { return Err(Status::BadRequest); };
+                    let left = limit - self.body_len;
+                    if digit as usize > left || n > (left - digit as usize) / 16 {
+                        return Err(Status::PayloadTooLarge);
+                    }
+                    Chunk::Size(n * 16 + digit as usize, digits + 1)
+                }
+            }
+            Chunk::Extension(n, started) => {
+                if b == 13 { Chunk::SizeLf(n) }
+                else {
+                    if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
+                    if !started && b != 59 && b != 32 && b != 9 { return Err(Status::BadRequest); }
+                    if self.extensions == 4096 { return Err(Status::TooLarge); }
+                    self.extensions += 1;
+                    Chunk::Extension(n, started || b == 59)
+                }
+            }
+            Chunk::SizeLf(n) => {
+                if b != 10 { return Err(Status::BadRequest); }
+                if n == 0 { Chunk::TrailerStart } else { Chunk::Data(n) }
+            }
+            Chunk::Data(n) => {
+                if self.used >= 8192 { return Err(Status::PayloadTooLarge); }
+                self.bytes[self.used] = b;
+                self.used += 1;
+                self.body_len += 1;
+                if n == 1 { Chunk::DataCr } else { Chunk::Data(n - 1) }
+            }
+            Chunk::DataCr => {
+                if b != 13 { return Err(Status::BadRequest); }
+                Chunk::DataLf
+            }
+            Chunk::DataLf => {
+                if b != 10 { return Err(Status::BadRequest); }
+                Chunk::Size(0, 0)
+            }
+            Chunk::TrailerStart => {
+                if b == 13 { Chunk::EndLf }
+                else {
+                    if !token(b) { return Err(Status::BadRequest); }
+                    let start = self.used;
+                    if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                    Chunk::Trailer(start)
+                }
+            }
+            Chunk::Trailer(start) => {
+                if b == 10 { return Err(Status::BadRequest); }
+                if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                if b == 13 { Chunk::TrailerLf(start) } else { Chunk::Trailer(start) }
+            }
+            Chunk::TrailerLf(start) => {
+                if b != 10 { return Err(Status::BadRequest); }
+                if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                let h = match self.header_at(start, self.used) { Ok(h) => h, Err(e) => return Err(e) };
+                if same(&self.bytes, start, h.colon, b"Content-Length")
+                    || same(&self.bytes, start, h.colon, b"Transfer-Encoding")
+                    || same(&self.bytes, start, h.colon, b"Host")
+                    || same(&self.bytes, start, h.colon, b"Connection")
+                    || same(&self.bytes, start, h.colon, b"Trailer") {
+                    return Err(Status::BadRequest);
+                }
+                Chunk::TrailerStart
+            }
+            Chunk::EndLf => {
+                if b != 10 { return Err(Status::BadRequest); }
+                self.complete = true;
+                Chunk::EndLf
+            }
+        };
+        Ok(())
+    }
+}
+
+mod stream;
+pub use stream::{BodyDecoder, Bytes};
+
+fn parse_header<const N: usize>(bytes: &[u8; N], from: usize, limit: usize) -> Result<Header, Status> {
+    if limit > N { return Err(Status::BadRequest); }
+    let mut i = from;
+    while i < limit && token(bytes[i]) { i += 1; }
+    if i == from || i >= limit || bytes[i] != 58 { return Err(Status::BadRequest); }
+    let colon = i;
+    i += 1;
+    while i < limit && (bytes[i] == 32 || bytes[i] == 9) { i += 1; }
+    let start = i;
+    let mut end = start;
+    while i < limit && bytes[i] != 13 {
+        let b = bytes[i];
+        if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
+        i += 1;
+        if b != 32 && b != 9 { end = i; }
+    }
+    if i + 1 >= limit || bytes[i + 1] != 10 { return Err(Status::BadRequest); }
+    Ok(Header { colon, start, end, next: i + 2 })
+}
+
+/// The request target relative to the innermost matched mount.
+#[derive(Drop)]
+pub struct Uri<'a>(pub crate::extract::Raw<'a>);
+
+impl Request {
+    pub fn uri(&self) -> Result<Uri<'_>, Status> {
+        if !self.is_complete() { return Err(Status::BadRequest); }
+        let start = if self.route.nested == 0 { self.start } else { self.route.start };
+        Ok(Uri(crate::extract::Raw::uri(self, start)))
     }
 }

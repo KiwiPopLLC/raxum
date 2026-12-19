@@ -1,5 +1,13 @@
+mod metadata;
+mod ws;
+mod stream;
+mod partial;
+mod multipart;
+mod sse;
+use raxum::extract::{RawQuery, RawForm, OriginalUri};
+use raxum::response::{IntoResponse, Html};
 use raxum::{Request, Status, Router, Response};
-use raxum::routing::{get, post, any, RouteError};
+use raxum::routing::{get, post, any, on, MethodFilter, RouteError};
 
 fn request<const N: usize>(data: &[u8; N]) -> Request {
     let mut req = Request::new();
@@ -7,7 +15,85 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
     req
 }
 
+fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
+    let mut req = raxum::Request::new();
+    let mut i = 0usize;
+    while i < N {
+        if req.take_continue() { return false; }
+        if let Err(_) = req.push_from(bytes, i, i + 1) { return false; }
+        i += 1;
+    }
+    req.take_continue() == expected && !req.take_continue()
+}
+
 fn main() -> u8 {
+    let meta = metadata::run(); if meta != 0 { return meta; }
+    let ws_code = ws::run(); if ws_code != 0 { return ws_code; }
+    let code = partial::run(); if code != 0 { return code; }
+    let streaming = stream::run(); if streaming != 0 { return streaming; }
+    let upload = multipart::run(); if upload != 0 { return upload; }
+    let events = sse::run(); if events != 0 { return events; }
+    let rc = appended(); if rc != 0 { return rc; }
+    let tuple_rc = tuples();
+    if tuple_rc != 0 { return tuple_rc; }
+    if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", true) { return 211; }
+    if !interim(b"POST / HTTP/1.1\r\nExpect: other\r\nContent-Length: 1\r\n\r\n", false) { return 212; }
+    if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n", false) { return 213; }
+    if !interim(b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", false) { return 214; }
+    let mut req = raxum::Request::new();
+    let bad = b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 4097\r\n\r\n";
+    match req.push(bad, 63) { Err(raxum::Status::PayloadTooLarge) => {}, _ => return 215 }
+    if req.take_continue() { return 216; }
+    let persistent = persistence();
+    if persistent != 0 { return persistent; }
+    let root_rc = roots();
+    if root_rc != 0 { return root_rc; }
+    let nested = nesting();
+    if nested != 0 { return nested; }
+    let rc = chunks();
+    if rc != 0 { return rc; }
+    let ok: Result<Html<'_, 2>, Status> = Ok(Html { body: b"hi" });
+    if ok.into_response().len != Response::html(b"hi", 2).len { return 214; }
+    let err: Result<(), Status> = Err(Status::Internal);
+    if err.into_response().bytes[9] != b'5' { return 215; }
+    if b"hi".into_response().len != [0u8; 2].into_response().len { return 216; }
+    if ().into_response().bytes[9] != b'2' { return 217; }
+    let form = request(b"HEAD /a?q=a+b%2B HTTP/1.1\r\n\r\n");
+    match form.form(b"q") { Ok(p) => if !p.is(b"a b+") { return 218; }, _ => return 219 }
+    match form.original_uri() { Ok(u) => if !u.is(b"/a?q=a+b%2B") { return 220; }, _ => return 221 }
+    match form.extract_parts::<OriginalUri<'_>>() {
+        Ok(OriginalUri(u)) => if !u.is(b"/a?q=a+b%2B") { return 171; }, _ => return 172,
+    }
+    match form.extract_parts::<RawQuery<'_>>() {
+        Ok(RawQuery(core::Option::Some(q))) => if !q.is(b"q=a+b%2B") { return 173; }, _ => return 174,
+    }
+    match form.extract::<RawForm<'_>>() {
+        Ok(RawForm(q)) => if !q.is(b"q=a+b%2B") { return 175; }, _ => return 176,
+    }
+    let posted = request(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b");
+    match posted.extract::<RawForm<'_>>() {
+        Ok(RawForm(q)) => if !q.is(b"a=b") { return 177; }, _ => return 178,
+    }
+    match posted.extract_parts::<RawQuery<'_>>() {
+        Ok(RawQuery(core::Option::None)) => {}, _ => return 179,
+    }
+    match form.raw_query() {
+        Ok(core::Option::Some(q)) => if !q.is(b"q=a+b%2B") { return 222; }, _ => return 223,
+    }
+    match request(b"GET /? HTTP/1.1\r\n\r\n").raw_query() {
+        Ok(core::Option::Some(q)) => if q.len() != 0 { return 224; }, _ => return 225,
+    }
+    match request(b"GET / HTTP/1.1\r\n\r\n").raw_query() {
+        Ok(core::Option::None) => {}, _ => return 226,
+    }
+    let methods = on(MethodFilter::GET.or(MethodFilter::QUERY), 91).merge(post(92));
+    let router = Router::new().route(b"/read", methods);
+    let query = request(b"QUERY /read HTTP/1.1\r\n\r\n");
+    match router.recognize(&query) { Ok(m) => if m.handler != 91 { return 210; }, _ => return 211 }
+    let patch = request(b"PATCH /read HTTP/1.1\r\n\r\n");
+    match router.recognize(&patch) { Err(Status::Allow(1031)) => {}, _ => return 212 }
+    if let Ok(_) = Router::new().route(b"/", methods.get(93)).validate() { return 213; }
+
     let mut req = Request::new();
     if let Ok(true) = req.push(b"GET /xy/", 8) { return 1; }
     let end = b"Q%20R?x HTTP/1.1\r\n\r\n";
@@ -33,6 +119,7 @@ fn main() -> u8 {
     let tail = request(b"PATCH /xy/a/b HTTP/1.1\r\n\r\n");
     match app.recognize(&tail) {
         Ok(m) => {
+            match m.as_str() { Ok(p) => if !p.is(b"/xy/{*rest}") { return 230; }, _ => return 231 }
             if m.handler != 5 { return 12; }
             match m.path(b"rest") { Ok(p) => if !p.is(b"a/b") { return 13; }, Err(_) => return 14 }
         }
@@ -78,5 +165,218 @@ fn main() -> u8 {
         Ok(3) => if out[0] != b'x' || out[2] != b'z' { return 37; },
         _ => return 38,
     }
+    0
+}
+
+fn invalid<const N: usize>(input: &[u8; N]) -> bool {
+    let mut r = Request::new();
+    match r.push(input, N) {
+        Err(Status::BadRequest) => {},
+        _ => return false,
+    }
+    match r.push(b"0\r\n\r\n", 5) { Err(Status::BadRequest) => true, _ => false }
+}
+
+fn trailers<const N: usize>(data: &[u8; N]) -> u8 {
+    let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Check: first\r\n\r\n");
+    let mut i = 0usize;
+    while i < N {
+        match req.push(&[data[i]], 1) {
+            Ok(done) => if done != (i + 1 == N) { return 201; }, _ => return 202,
+        }
+        i += 1;
+    }
+    match req.header(b"x-check") { Ok(v) => if !v.is(b"first") { return 203; }, _ => return 204 }
+    match req.trailer(b"X-CHECK") { Ok(v) => if !v.is(b"last") { return 205; }, _ => return 206 }
+    match req.trailer(b"Trace") { Ok(v) => if !v.is(b"ok") { return 207; }, _ => return 208 }
+    if let Ok(_) = req.header(b"Trace") { return 209; }
+    let mut out = [0u8; 1];
+    match req.body(&mut out) { Ok(1) => if out[0] != b'a' { return 210; }, _ => return 211 }
+    0
+}
+
+fn chunks() -> u8 {
+    let result = trailers(b"1 ;part=\"a;b\"\r\na\r\n0;end=true\r\nX-Check: last \t\r\nTrace: ok\r\n\r\n");
+    if result != 0 { return result; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;foo\n") { return 212; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Name: x\r\n") { return 213; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ncontent-LENGTH: 1\r\n") { return 214; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n") { return 215; }
+    let mut ext = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0;");
+    match ext.push(&[65u8; 4096], 4096) { Err(Status::TooLarge) => {}, _ => return 216 }
+    let mut fields = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX:");
+    match fields.push(&[65u8; 4096], 4096) { Err(Status::TooLarge) => {}, _ => return 217 }
+    let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let data = b"2\r\nxy\r\n1\r\nz\r\n0\r\n\r\n";
+    let mut i = 0usize;
+    while i < 18 {
+        match req.push(&[data[i]], 1) {
+            Ok(done) => if done != (i == 17) { return 181; },
+            _ => return 182,
+        }
+        i += 1;
+    }
+    let mut out = [0u8; 3];
+    match req.body(&mut out) { Ok(3) => {}, _ => return 183 }
+    if out[0] != 120 || out[1] != 121 || out[2] != 122 { return 184; }
+    let scoped = Router::new().nest(b"/a", Router::new().fallback(12).without_root_route());
+    if dispatch(&scoped, b"GET /a HTTP/1.1\r\n\r\n") != 0 { return 185; }
+    if dispatch(&scoped, b"GET /a/ HTTP/1.1\r\n\r\n") != 12 { return 186; }
+    if dispatch(&scoped, b"GET /a/x HTTP/1.1\r\n\r\n") != 12 { return 187; }
+    if !invalid(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") { return 185; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") { return 186; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n") { return 187; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n") { return 188; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n") { return 189; }
+    let mut large = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n");
+    match large.push(&[65u8; 4096], 4096) { Ok(false) => {}, _ => return 190 }
+    match large.push(b"\r\n1", 3) { Err(Status::PayloadTooLarge) => 0, _ => 191 }
+}
+
+fn dispatch<const N: usize>(app: &Router, data: &[u8; N]) -> u16 {
+    let req = request(data);
+    match app.recognize(&req) {
+        Ok(m) => m.handler,
+        Err(Status::Allow(_)) => 405,
+        Err(_) => 0,
+    }
+}
+
+fn nesting() -> u8 {
+    let inner = Router::new().route(b"/", get(1)).route(b"/x", get(2))
+        .route(b"/custom", get(3).fallback(4)).method_not_allowed_fallback(5)
+        .route(b"/y", get(6)).fallback(7);
+    let app = Router::new().route(b"/{a}/{b}", get(8)).nest(b"/api", inner)
+        .merge(Router::new().nest(b"/org/{id}", inner)).fallback(9);
+    if dispatch(&app, b"GET /api HTTP/1.1\r\n\r\n") != 1 { return 160; }
+    if dispatch(&app, b"GET /api/ HTTP/1.1\r\n\r\n") != 9 { return 161; }
+    if dispatch(&app, b"GET /apix HTTP/1.1\r\n\r\n") != 9 { return 162; }
+    if dispatch(&app, b"POST /api/x HTTP/1.1\r\n\r\n") != 5 { return 163; }
+    if dispatch(&app, b"POST /api/y HTTP/1.1\r\n\r\n") != 405 { return 164; }
+    if dispatch(&app, b"POST /api/custom HTTP/1.1\r\n\r\n") != 4 { return 165; }
+    if dispatch(&app, b"GET /api/z HTTP/1.1\r\n\r\n") != 7 { return 166; }
+    let req = request(b"POST /org/a%20b/foo HTTP/1.1\r\n\r\n");
+    match app.recognize(&req) {
+        Ok(m) => {
+            if m.handler != 7 { return 167; }
+            match m.path(b"id") { Ok(p) => if !p.is(b"a b") { return 168; }, Err(_) => return 169 }
+            match m.as_str() { Err(Status::NotFound) => {}, _ => return 170 }
+        }
+        Err(_) => return 171,
+    }
+    let deep = Router::new().nest(b"/v1", Router::new().nest(b"/svc", Router::new().fallback(11))
+        .fallback(12)).route(b"/v1/svc/info", get(13));
+    if dispatch(&deep, b"GET /v1/svc HTTP/1.1\r\n\r\n") != 11 { return 172; }
+    if dispatch(&deep, b"GET /v1/svc/info HTTP/1.1\r\n\r\n") != 13 { return 173; }
+    if dispatch(&deep, b"GET /v1/svc/other HTTP/1.1\r\n\r\n") != 11 { return 174; }
+    if dispatch(&deep, b"GET /v1/other HTTP/1.1\r\n\r\n") != 12 { return 175; }
+    match Router::new().nest(b"/{*all}", Router::new()).validate() {
+        Err(RouteError::InvalidPattern) => {}, _ => return 176,
+    }
+    0
+}
+
+fn roots() -> u8 {
+    let child = Router::new().route(b"/", get(10));
+    let app = Router::new().nest(b"/a", child.without_slash_route())
+        .nest(b"/b", child.without_root_route())
+        .nest(b"/c", child.add_slash_handler_to_root_route())
+        .nest(b"/d", child.route_root(get(11)));
+    if dispatch(&app, b"GET /a HTTP/1.1\r\n\r\n") != 10 { return 177; }
+    if dispatch(&app, b"GET /a/ HTTP/1.1\r\n\r\n") != 0 { return 178; }
+    if dispatch(&app, b"GET /b HTTP/1.1\r\n\r\n") != 0 { return 179; }
+    if dispatch(&app, b"GET /b/ HTTP/1.1\r\n\r\n") != 10 { return 180; }
+    if dispatch(&app, b"GET /c HTTP/1.1\r\n\r\n") != 10 { return 181; }
+    if dispatch(&app, b"GET /c/ HTTP/1.1\r\n\r\n") != 10 { return 182; }
+    if dispatch(&app, b"GET /d HTTP/1.1\r\n\r\n") != 11 { return 183; }
+    if dispatch(&app, b"GET /d/ HTTP/1.1\r\n\r\n") != 10 { return 184; }
+    let scoped = Router::new().nest(b"/a", Router::new().fallback(12).without_root_route());
+    if dispatch(&scoped, b"GET /a HTTP/1.1\r\n\r\n") != 0 { return 185; }
+    if dispatch(&scoped, b"GET /a/ HTTP/1.1\r\n\r\n") != 12 { return 186; }
+    if dispatch(&scoped, b"GET /a/x HTTP/1.1\r\n\r\n") != 12 { return 187; }
+    0
+}
+
+fn persistence() -> u8 {
+    let data = b"GET / HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n";
+    let mut first = Request::new();
+    match first.push_from(data, 0, 36) { Ok(18) => {}, _ => return 188 }
+    if !first.keep_alive() { return 189; }
+    let mut next = Request::new();
+    match next.push_from(data, 18, 36) { Ok(36) => {}, _ => return 190 }
+    if !next.is_complete() || next.keep_alive() { return 191; }
+    if let Ok(_) = next.push_from(data, 21, 20) { return 192; }
+    if next.is_complete() { return 193; }
+    let close = request(b"GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n");
+    if !close.is_complete() || close.keep_alive() { return 194; }
+    let upgrade = request(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\n\r\n");
+    if upgrade.keep_alive() { return 195; }
+    let mut err = Response::error(Status::NotFound);
+    if !err.enable_keep_alive(first.method()) { return 196; }
+    let mut malformed = Response::text(b"test", 4);
+    malformed.len -= 1;
+    if malformed.enable_keep_alive(first.method()) { return 197; }
+    let mut empty = Response::builder().status(204).body(b"", 0);
+    if !empty.enable_keep_alive(first.method()) { return 198; }
+    0
+}
+
+fn exact<const N: usize>(r: Response, expected: &[u8; N]) -> bool {
+    if r.len != N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if r.bytes[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn tuples() -> u8 {
+    use raxum::response::ForceStatusCode;
+    let html = Html { body: b"abc" };
+    let check = (201u16, [(b"content-type", b"custom")], html).into_response();
+    if !exact(check, b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 3\r\ncontent-type: custom\r\n\r\nabc") {
+        return 231;
+    }
+    let nested = (202u16, Status::BadRequest).into_response();
+    if !exact(nested, b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") { return 232; }
+    let invalid = (201u16, [(b"bad header", b"x")], b"abc").into_response();
+    if invalid.bytes[9] != 53 { return 233; }
+    let bad = (201u16, [(b"Content-Length", b"9")], ()).into_response();
+    if bad.bytes[9] != 53 { return 234; }
+    if !exact((204u16, ()).into_response(), b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") {
+        return 235;
+    }
+    let forced = (ForceStatusCode(202), Status::Internal).into_response();
+    if forced.bytes[9] != 50 || forced.bytes[11] != 50 { return 236; }
+    let mut r = (201u16, ([(b"x-id", b"a"), (b"X-ID", b"b")], b"hi")).into_response();
+    if !r.enable_keep_alive(raxum::http::Method::GET) { return 237; }
+    if !exact(r, b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nContent-Type: application/octet-stream\r\nX-ID: b\r\n\r\nhi") {
+        return 238;
+    }
+    let too_long = (201u16, [0u8; 2048]).into_response();
+    if too_long.bytes[9] != 53 { return 239; }
+    let original = (204u16,).into_response();
+    if !exact((200u16, original).into_response(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+        return 240;
+    }
+    0
+}
+
+fn appended() -> u8 {
+    use raxum::response::AppendHeaders;
+    let a = AppendHeaders([(b"set-cookie", b"a=1"), (b"Set-Cookie", b"b=2")]).into_response();
+    if !exact(a, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nset-cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n") { return 241; }
+    let mut r = (201u16, [(b"x-id", b"a")], AppendHeaders([(b"x-id", b"b"), (b"X-ID", b"c")]), Html { body: b"abc" }).into_response();
+    if !r.enable_keep_alive(raxum::http::Method::GET) { return 242; }
+    if !exact(r, b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\nContent-Type: text/html; charset=utf-8\r\nx-id: a\r\nx-id: b\r\nX-ID: c\r\n\r\nabc") { return 243; }
+    let r = (AppendHeaders([(b"x-id", b"a"), (b"x-id", b"b")]), [(b"X-ID", b"c")], ()).into_response();
+    if !exact(r, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nX-ID: c\r\n\r\n") { return 244; }
+    let e = (201u16, AppendHeaders([(b"x-id", b"bad\n")]), ()).into_response();
+    if e.bytes[9] != 53 { return 245; }
+    let e = AppendHeaders([(b"transfer-encoding", b"chunked")]).into_response();
+    if e.bytes[9] != 53 { return 246; }
+    let r = [(b"X-ID", b"a"), (b"x-id", b"b")].into_response();
+    if !exact(r, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nx-id: b\r\n\r\n") { return 247; }
     0
 }

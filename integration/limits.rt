@@ -1,0 +1,57 @@
+use super::{request, status};
+use raxum::{Request, Response, Router, Status};
+use raxum::extract::{Bytes, DefaultBodyLimit};
+use raxum::routing::{post, put, MatchedPath};
+use raxum::middleware::Next;
+
+fn consume(req: &Request) -> Response {
+    match req.extract::<Bytes<'_>>() {
+        Ok(raw) => if raw.is(b"abc") { Response::text(b"ok", 2) } else { Response::error(Status::Internal) },
+        Err(e) => Response::error(e),
+    }
+}
+
+fn endpoint(m: &MatchedPath<'_>) -> Response { consume(m.request()) }
+
+async fn handler(app: Router, req: Request, _: ()) -> Response {
+    let m = match app.recognize(&req) { Ok(v) => v, Err(e) => return Response::error(e) };
+    if m.handler == 2 { return Response::text(b"ignore", 6); }
+    consume(&req)
+}
+
+async fn pass(req: Request, next: Next) -> Response {
+    rokio::task::yield_now().await;
+    next.run(req).await
+}
+
+pub async fn run() -> u8 {
+    let small = post(1).layer(DefaultBodyLimit::max(2));
+    let inner = Router::new().route(b"/items", small)
+        .route(b"/items", put(1).layer(DefaultBodyLimit::max(3)))
+        .route(b"/ignore", post(2))
+        .route(b"/off", post(1).layer(DefaultBodyLimit::disable()));
+    let app = Router::new().nest(b"/api", inner)
+        .route_service(b"/direct", endpoint)
+        .fallback_service(endpoint)
+        .route_layer(DefaultBodyLimit::max(1))
+        .route(b"/later", post(1));
+    let service = app.with_state(()).handler(handler).layer(raxum::from_fn!(pass));
+    let over = request(b"POST /api/items HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(over).await) != 413 { return 211; }
+    let exact = request(b"PUT /api/items HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(exact).await) != 200 { return 212; }
+    let untouched = request(b"POST /api/ignore HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(untouched).await) != 200 { return 213; }
+    let disabled = request(b"POST /api/off HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(disabled).await) != 200 { return 214; }
+    let later = request(b"POST /later HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(later).await) != 200 { return 215; }
+    let direct = request(b"POST /direct HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n");
+    if status(app.oneshot(direct).await) != 413 { return 216; }
+    let miss = request(b"POST /other HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(service.call(miss).await) != 200 { return 217; }
+    let global = app.layer(DefaultBodyLimit::max(0)).with_state(()).handler(handler);
+    let miss = request(b"POST /other HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc");
+    if status(global.call(miss).await) != 413 { return 218; }
+    0
+}

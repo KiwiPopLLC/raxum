@@ -4,8 +4,13 @@ use raxum::response::IntoResponse;
 use ravel::{Deserialize, Serialize};
 use ravel_json::{Document, Error, Kind};
 
+mod rejection;
+pub use rejection::RejectionText;
+
+#[derive(Drop)]
 pub struct Json<T>(pub T);
 
+#[derive(Drop)]
 pub enum JsonRejection {
     MissingJsonContentType,
     BytesRejection(Status),
@@ -28,7 +33,9 @@ impl JsonRejection {
 }
 
 impl IntoResponse for JsonRejection {
-    fn into_response(self) -> Response { Response::error(self.status()) }
+    fn into_response(self) -> Response {
+        (self.status().as_u16(), self.body_text()).into_response()
+    }
 }
 
 impl<T: Deserialize> Json<T> {
@@ -49,27 +56,81 @@ impl<T: Deserialize> Json<T> {
 
     /// Require application/json or an application subtype with a +json suffix.
     pub fn from_request(req: &Request) -> Result<Json<T>, JsonRejection> {
-        let mut body = [0u8; 4096];
-        let n = match req.body(&mut body) {
-            Ok(n) => n,
-            Err(s) => return Err(JsonRejection::BytesRejection(s)),
-        };
+        if !req.is_complete() { return Err(JsonRejection::BytesRejection(Status::BadRequest)); }
         match req.header(b"content-type") {
             Ok(v) => if !v.is_media_type(b"application", b"json", true) { return Err(JsonRejection::MissingJsonContentType); },
             Err(Status::TooLarge) => return Err(JsonRejection::BytesRejection(Status::TooLarge)),
             Err(_) => return Err(JsonRejection::MissingJsonContentType),
         }
+        let mut body = [0u8; 4096];
+        let n = match req.body(&mut body) {
+            Ok(n) => n,
+            Err(s) => return Err(JsonRejection::BytesRejection(s)),
+        };
         let mut doc = Document::<256, 4096>::new();
         Json::<T>::from_bytes(&body, n, &mut doc)
     }
 }
 
-impl<T: Serialize> IntoResponse for Json<T> {
+impl<T: Serialize + Drop> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         let mut out = [0u8; 2048];
         match ravel_json::to_writer(&self.0, &mut out) {
             Ok(n) => Response::json(&out, n),
             Err(_) => Response::error(Status::Internal),
         }
+    }
+}
+
+impl<T> core::ops::Deref for Json<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+
+impl<T> core::ops::DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+impl<'a, T: Deserialize> raxum::extract::FromRequest<'a> for Json<T> {
+    type Rejection = JsonRejection;
+    fn from_request(req: &'a Request) -> Result<Self, JsonRejection> {
+        Json::<T>::from_request(req)
+    }
+}
+
+impl<'a, T: Deserialize> raxum::extract::OptionalFromRequest<'a> for Json<T> {
+    type Rejection = JsonRejection;
+    fn from_request(req: &'a Request) -> Result<core::Option<Self>, JsonRejection> {
+        if !req.is_complete() { return Err(JsonRejection::BytesRejection(Status::BadRequest)); }
+        // A complete, validated request reports BadRequest for a missing
+        // header. Other errors (including an oversized value) are rejections.
+        if let Err(Status::BadRequest) = req.header(b"content-type") {
+            return Ok(core::Option::None);
+        }
+        match Json::<T>::from_request(req) {
+            Ok(body) => Ok(core::Option::Some(body)), Err(e) => Err(e),
+        }
+    }
+}
+
+mod form_error;
+pub use form_error::{QueryRejection, FormRejection, FormError, FormReason};
+mod path_error;
+pub use path_error::{PathRejection, PathErrorKind, FailedToDeserializePathParams, PathRejectionText};
+mod urlencoded;
+pub use urlencoded::{Form, Path, Query};
+
+/// Encode an event without adding a codec dependency to the core router.
+pub trait JsonData {
+    fn json_data<T: Serialize + Drop>(self, value: T) -> Result<raxum::response::sse::Event, Error>;
+}
+
+impl JsonData for raxum::response::sse::Event {
+    fn json_data<T: Serialize + Drop>(self, value: T) -> Result<Self, Error> {
+        let mut bytes = [0u8; 1024];
+        let len = match ravel_json::to_writer(&value, &mut bytes) { Ok(n) => n, Err(e) => return Err(e) };
+        let mut writer = self.into_data_writer();
+        writer.write(&bytes, len);
+        Ok(writer.into_event())
     }
 }

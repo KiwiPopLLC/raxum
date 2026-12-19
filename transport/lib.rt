@@ -1,48 +1,159 @@
-//! Rokio adapter. One bounded request and response per connection.
+//! Rokio adapter. Bounded, sequential HTTP/1 exchanges.
 use raxum::{Request, Response, Status};
 use rokio::net::TcpStream;
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use rokio::net::{UnixListener, UnixStream};
 
-pub async fn receive(stream: &mut TcpStream) -> Result<Request, Status> {
-    let mut request = Request::new();
-    let mut bytes = [0u8; 1024];
-    loop {
-        match stream.read(&mut bytes).await {
-            Ok(count) => {
-                if count == 0 { return Err(Status::BadRequest); }
-                match request.push(&bytes, count) {
-                    Ok(true) => return Ok(request),
-                    Ok(false) => {}
-                    Err(status) => return Err(status),
-                }
-            }
-            Err(_) => return Err(Status::BadRequest),
-        }
-    }
+/// Accept one owned connection. Listeners are borrowed for the serve loop.
+pub trait Listener {
+    type Io: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static;
+    type Addr: Drop;
+    fn accept(&self) -> impl Future<Output = Result<(Self::Io, Self::Addr), isize>> + Drop;
+    fn local_addr(&self) -> Result<Self::Addr, isize>;
 }
 
-pub async fn reply(stream: &mut TcpStream, response: &Response) -> Result<(), isize> {
+impl Listener for TcpListener {
+    type Io = TcpStream;
+    type Addr = rokio::net::SocketAddr;
+    async fn accept(&self) -> Result<(TcpStream, Self::Addr), isize> {
+        let stream = match TcpListener::accept(self).await { Ok(s) => s, Err(e) => return Err(e) };
+        match stream.peer_addr() { Ok(a) => Ok((stream, a)), Err(e) => Err(e) }
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { TcpListener::local_addr(self) }
+}
+
+impl Listener for UnixListener {
+    type Io = UnixStream;
+    type Addr = rokio::net::unix::SocketAddr;
+    async fn accept(&self) -> Result<(UnixStream, Self::Addr), isize> { UnixListener::accept(self).await }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { UnixListener::local_addr(self) }
+}
+
+pub trait ListenerExt: Listener {
+    fn limit_connections(self, limit: usize) -> Result<ConnLimiter<Self>, isize> where Self: Drop {
+        match OwnedSemaphore::new(limit) {
+            Ok(permits) => Ok(ConnLimiter { listener: self, permits }), Err(e) => Err(e),
+        }
+    }
+    fn tap_io(self, tap: fn(&mut Self::Io)) -> TapIo<Self> { TapIo { inner: self, tap } }
+}
+impl<L: Listener> ListenerExt for L {}
+
+pub struct TapIo<L: Listener> { inner: L, tap: fn(&mut L::Io) }
+
+impl<L: Listener + Drop> Drop for TapIo<L> {
+    fn drop(&mut self) {}
+}
+
+impl<L: Listener> Listener for TapIo<L> {
+    type Io = L::Io;
+    type Addr = L::Addr;
+    async fn accept(&self) -> Result<(Self::Io, Self::Addr), isize> {
+        let (mut stream, addr) = match self.inner.accept().await { Ok(pair) => pair, Err(e) => return Err(e) };
+        (self.tap)(&mut stream);
+        Ok((stream, addr))
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { self.inner.local_addr() }
+}
+
+
+pub async fn receive<I: AsyncRead + AsyncWrite>(stream: &mut I) -> Result<Request, Status> {
+    let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
+    read_next(stream, &mut input).await
+}
+
+pub async fn reply<I: AsyncRead + AsyncWrite>(stream: &mut I, response: &Response) -> Result<(), isize> {
     stream.write_all(&response.bytes, response.len).await
 }
 
 use core::Copy;
 use raxum::Service;
+use raxum::middleware::{MakeService, RequestInfo};
 use rokio::net::TcpListener;
 use rokio::time::timeout;
 
-async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>)
-    where S: Copy + Drop, F: Future<Output = Response> + Drop {
-    let response = match timeout(10000, receive(&mut stream)).await {
-        Ok(Ok(request)) => {
-            let method = request.method();
-            match timeout(10000, service.call(request)).await {
-                Ok(response) => response,
-                Err(_) => Response::builder().status(504).body(b"", 0).for_method(method),
+use rokio::sync::mpsc;
+
+#[derive(Drop)]
+struct Pending { bytes: [u8; 1024], start: usize, end: usize }
+
+async fn read_next<I: AsyncRead + AsyncWrite>(stream: &mut I, input: &mut Pending) -> Result<Request, Status> {
+    let mut req = Request::new();
+    loop {
+        if input.start == input.end {
+            input.start = 0;
+            input.end = match stream.read(&mut input.bytes).await {
+                Ok(0) => return Err(Status::BadRequest),
+                Ok(n) => n,
+                Err(_) => return Err(Status::BadRequest),
+            };
+        }
+        input.start = match req.push_from(&input.bytes, input.start, input.end) {
+            Ok(i) => i, Err(e) => return Err(e),
+        };
+        if req.take_continue() {
+            if let Err(_) = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n", 25).await {
+                return Err(Status::BadRequest);
             }
         }
-        Ok(Err(status)) => Response::error(status),
-        Err(_) => Response::builder().status(408).body(b"", 0),
-    };
-    timeout(10000, reply(&mut stream, &response)).await;
+        if req.is_complete() { return Ok(req); }
+    }
+}
+
+async fn connection<S, F, C: RequestInfo + Drop + 'static, I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static>(
+    mut stream: I, service: Service<S, F>, info: C, stop: mpsc::Sender<'static, u8, 1>)
+    where S: core::any::Any + Copy + Drop, F: Future<Output = Response> + Drop + 'static {
+    let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
+    let mut count = 0usize;
+    loop {
+        // Only idle keep-alive reads are canceled during graceful shutdown.
+        if count > 0 && input.start == input.end {
+            if stop.is_closed() { return; }
+            input.start = 0;
+            input.end = match rokio::future::select(stop.closed(),
+                timeout(10000, stream.read(&mut input.bytes)), true).await {
+                rokio::future::Either::Second(Ok(Ok(n))) => n,
+                _ => return,
+            };
+            if input.end == 0 { return; }
+        }
+        count += 1;
+        let mut again = false;
+        let mut legacy = false;
+        let mut response = match timeout(10000, read_next(&mut stream, &mut input)).await {
+            Ok(Ok(mut request)) => {
+                if let Err(_) = info.insert_into(&mut request) {
+                    let mut failed = Response::error(Status::Internal).for_method(request.method());
+                    if request.is_http_10() { failed.use_http_10(); }
+                    timeout(10000, reply(&mut stream, &failed)).await;
+                    return;
+                }
+                legacy = request.is_http_10();
+                let method = request.method();
+                let offer = ws::offer(&request);
+                let persistent = request.keep_alive() && count < 100;
+                match timeout(10000, service.call(request)).await {
+                    Ok(mut response) => {
+                        if ws::switching(&response) {
+                            timeout(10000, ws::switch(stream, input, offer, response)).await;
+                            return;
+                        }
+                        again = persistent && !stop.is_closed() && response.enable_keep_alive(method);
+                        response
+                    }
+                    Err(_) => Response::builder().status(504).body(b"", 0).for_method(method),
+                }
+            }
+            Ok(Err(status)) => Response::error(status),
+            Err(_) => Response::builder().status(408).body(b"", 0),
+        };
+        if legacy { response.use_http_10(); }
+        match timeout(10000, reply(&mut stream, &response)).await {
+            Ok(Ok(())) => {}, _ => return,
+        }
+        if !again || stop.is_closed() { return; }
+        rokio::task::yield_now().await;
+    }
 }
 
 use core::Option::Some;
@@ -52,9 +163,10 @@ use rokio::task::JoinSet;
 // from a shutdown future fit in one Rokio wait set.
 const LIMIT: usize = 12;
 
-async fn accept_loop<S, F>(listener: &TcpListener, service: &Service<S, F>, jobs: &mut JoinSet<()>)
-    -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+async fn accept_loop<L: Listener, M: MakeService<L::Addr>>(listener: &L, factory: &M, jobs: &mut JoinSet<()>,
+    stop: &mpsc::Sender<'static, u8, 1>)
+    -> Result<(), isize> {
+    let service = factory.service();
     if let Err(e) = service.validate() { return Err(e); }
     loop {
         if jobs.len() == LIMIT {
@@ -73,29 +185,82 @@ async fn accept_loop<S, F>(listener: &TcpListener, service: &Service<S, F>, jobs
                 rokio::future::Either::Second(stream) => stream,
             }
         };
-        let stream = match incoming { Ok(s) => s, Err(e) => return Err(e) };
-        if let Err(e) = jobs.spawn(connection(stream, service.copy())) { return Err(e); }
+        let (stream, addr) = match incoming { Ok(pair) => pair, Err(e) => return Err(e) };
+        if let Err(e) = jobs.spawn(connection(stream, service.copy(), factory.connect_info(addr), stop.clone())) { return Err(e); }
         rokio::task::yield_now().await;
     }
 }
 
-pub async fn serve<S, F>(listener: &TcpListener, service: Service<S, F>) -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+pub async fn serve<L: Listener, M: MakeService<L::Addr> + Drop>(listener: &L, service: M) -> Result<(), isize> {
     let mut jobs = JoinSet::new();
-    accept_loop(listener, &service, &mut jobs).await
+    let (stop, _live) = match mpsc::owned_channel::<u8, 1>() { Ok(pair) => pair, Err(e) => return Err(e) };
+    accept_loop(listener, &service, &mut jobs, &stop).await
 }
 
-pub async fn serve_with_graceful_shutdown<S, F, G>(listener: &TcpListener, service: Service<S, F>, shutdown: G)
+pub async fn serve_with_graceful_shutdown<L: Listener, M: MakeService<L::Addr> + Drop, G>(listener: &L, service: M, shutdown: G)
     -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
-          G: Future<Output = ()> + Drop {
+    where G: Future<Output = ()> + Drop {
     let mut jobs = JoinSet::new();
-    match rokio::future::select(shutdown, accept_loop(listener, &service, &mut jobs), true).await {
+    let (stop, mut live) = match mpsc::owned_channel::<u8, 1>() { Ok(pair) => pair, Err(e) => return Err(e) };
+    match rokio::future::select(shutdown, accept_loop(listener, &service, &mut jobs, &stop), true).await {
         rokio::future::Either::First(()) => {}
         rokio::future::Either::Second(result) => return result,
     }
+    live.close();
     while !jobs.is_empty() {
         if let Some(Err(e)) = jobs.join_next().await { return Err(e.raw_os_error()); }
     }
     Ok(())
 }
+
+use rokio::sync::{OwnedSemaphore, OwnedSemaphorePermit, AcquireError};
+
+#[derive(Drop)]
+pub struct ConnLimiter<L> { listener: L, permits: OwnedSemaphore }
+
+#[derive(Drop)]
+pub struct ConnLimiterIo<I> { io: I, permit: OwnedSemaphorePermit }
+
+impl<L: Listener> Listener for ConnLimiter<L> {
+    type Io = ConnLimiterIo<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&self) -> Result<(Self::Io, Self::Addr), isize> {
+        // Acquire before accepting, so excess clients stay in the backlog.
+        let permit = match self.permits.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(AcquireError::Capacity) => return Err(-28),
+            Err(AcquireError::Io(e)) => return Err(e),
+            Err(AcquireError::Closed) => return Err(-32),
+        };
+        match self.listener.accept().await {
+            Ok((io, addr)) => Ok((ConnLimiterIo { io, permit }, addr)),
+            Err(e) => Err(e),
+        }
+    }
+    fn local_addr(&self) -> Result<Self::Addr, isize> { self.listener.local_addr() }
+}
+
+impl<I: AsyncRead> AsyncRead for ConnLimiterIo<I> {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { self.io.poll_read(cx, buf) }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.io.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+impl<I: AsyncWrite> AsyncWrite for ConnLimiterIo<I> {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.io.poll_write(cx, buf, offset, len)
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> { self.io.poll_flush(cx) }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> { self.io.poll_shutdown(cx) }
+}
+
+pub mod sse;
+
+pub mod body;
+mod framing;
+pub mod ws;

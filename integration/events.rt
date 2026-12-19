@@ -1,0 +1,78 @@
+use raxum::response::sse::{Event, EventError};
+use raxum_rokio::sse::{Sse, KeepAlive, Error};
+use rokio::sync::mpsc;
+use rokio::io::{duplex, DuplexStream, AsyncReadExt};
+use rokio::time::timeout;
+
+async fn serve<const N: usize>(
+    io: DuplexStream, rx: mpsc::Receiver<'static, Event, 2>, wire: &'static [u8; N], ping: bool,
+) -> Result<(), Error> {
+    let mut req = raxum::Request::new();
+    match req.push(wire, N) { Ok(true) => {}, _ => return Err(Error::Io(-22)) }
+    let mut s = Sse::new(rx);
+    if ping { s = s.keep_alive(KeepAlive::new().interval(5).text("tick")); }
+    s.reply(io, &req).await
+}
+
+async fn expect<const N: usize>(client: &mut DuplexStream, bytes: &[u8; N]) -> bool {
+    let mut buf = [0u8; N];
+    if let Err(_) = client.read_exact(&mut buf).await { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if bytes[i] != buf[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn release<T: Drop>(_value: T) {}
+
+async fn stream() -> u8 {
+    let (socket, mut client) = match duplex(1) { Ok(v) => v, _ => return 131 };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 2>() { Ok(v) => v, _ => return 132 };
+    if let Err(_) = tx.try_send(Event::raw(b"")) { return 133; }
+    if let Err(_) = tx.try_send(Event::default().data("hi")) { return 134; }
+    if let Ok(_) = tx.try_send(Event::default()) { return 135; }
+    let task = rokio::spawn(serve(socket, rx, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", true));
+    if !expect(&mut client, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").await { return 136; }
+    if !expect(&mut client, b"a\r\ndata: hi\n\n\r\n").await { return 137; }
+    if !expect(&mut client, b"8\r\n: tick\n\n\r\n").await { return 138; }
+    if let Err(_) = tx.send(Event::default().id("2").data("ok")).await { return 139; }
+    release(tx);
+    if !expect(&mut client, b"10\r\nid: 2\ndata: ok\n\n\r\n0\r\n\r\n").await { return 140; }
+    match task.await { Ok(Ok(())) => 0, _ => 141 }
+}
+
+async fn closed<const N: usize, const M: usize>(wire: &'static [u8; N], expected: &[u8; M]) -> bool {
+    let (socket, mut client) = match duplex(1024) { Ok(v) => v, _ => return false };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 2>() { Ok(v) => v, _ => return false };
+    if let Err(_) = tx.try_send(Event::default().data("test")) { return false; }
+    release(tx);
+    if let Err(_) = serve(socket, rx, wire, false).await { return false; }
+    if !expect(&mut client, expected).await { return false; }
+    let mut byte = [0u8; 1];
+    match client.read(&mut byte).await { Ok(0) => true, _ => false }
+}
+
+pub async fn run() -> u8 {
+    let rc = stream().await;
+    if rc != 0 { return rc; }
+    if !closed(b"GET / HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: test\n\n").await { return 142; }
+    if !closed(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").await { return 143; }
+    let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let (socket, client) = match duplex(1) { Ok(v) => v, _ => return 144 };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 2>() { Ok(v) => v, _ => return 145 };
+    release(client);
+    match serve(socket, rx, get, false).await { Err(Error::Io(-32)) => {}, _ => return 146 }
+    if !tx.is_closed() { return 147; }
+    let (socket, _client) = match duplex(1024) { Ok(v) => v, _ => return 148 };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 2>() { Ok(v) => v, _ => return 149 };
+    if let Ok(_) = timeout(2, serve(socket, rx, get, false)).await { return 150; }
+    if !tx.is_closed() { return 151; }
+    let (socket, _peer) = match duplex(1024) { Ok(v) => v, _ => return 152 };
+    let (tx, rx) = match mpsc::owned_channel::<Event, 2>() { Ok(v) => v, _ => return 153 };
+    if let Err(_) = tx.try_send(Event::default().id("bad\n")) { return 154; }
+    match serve(socket, rx, get, false).await { Err(Error::Event(EventError::InvalidField)) => 0, _ => 155 }
+}

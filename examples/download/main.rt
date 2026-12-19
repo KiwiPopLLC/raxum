@@ -1,0 +1,57 @@
+//! Generate a binary response on demand. Never stage the whole download.
+use core::Option::{Some, None};
+use raxum_rokio::body::{Body, TryStream, Bytes, Error};
+use rokio::net::{TcpListener, TcpStream};
+use rokio::time::{sleep, timeout};
+
+#[derive(Drop)]
+struct Download { at: usize, end: usize, fail: bool, gap: bool }
+
+impl TryStream for Download {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        let mut frame = Bytes { bytes: [0u8; 1024], len: 0 };
+        if self.gap {
+            self.gap = false;
+            sleep(10).await;
+            return Ok(Some(frame));
+        }
+        if self.fail && self.at > 0 { return Err(Error::Io(-5)); }
+        if self.at == self.end { return Ok(None); }
+        while frame.len < 1024 && self.at < self.end {
+            frame.bytes[frame.len] = (self.at % 256) as u8;
+            self.at += 1;
+            frame.len += 1;
+        }
+        self.gap = self.at == 1024;
+        Ok(Some(frame))
+    }
+}
+
+pub async fn connection(mut stream: TcpStream) {
+    let req = match raxum_rokio::receive(&mut stream).await { Ok(r) => r, Err(_) => return };
+    let uri = match req.original_uri() { Ok(v) => v, _ => return };
+    let end = if uri.is(b"/empty") { 0usize } else { 2097171usize };
+    let body = Body::from_stream(Download { at: 0, end, fail: uri.is(b"/fail"), gap: false });
+    body.reply(stream, &req).await;
+}
+
+async fn serve(listener: TcpListener) -> u8 {
+    loop {
+        let stream = match listener.accept().await { Ok(s) => s, Err(_) => return 4 };
+        timeout(10000, connection(stream)).await;
+    }
+}
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 1 };
+    match listener.local_addr() {
+        Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    match rokio::block_on(serve(listener)) { Ok(n) => n, _ => 5 }
+}

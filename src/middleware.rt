@@ -1,22 +1,32 @@
-//! A typed async handler with synchronous request guards and response maps.
+//! Typed async handlers, around middleware, guards and response maps.
+mod next;
+pub use next::{Next, ResponseFuture};
 use crate::{Request, Response, Router, Status};
 use core::Copy;
 
 fn pass(_: &Request) -> Result<(), Response> { Ok(()) }
 fn identity(response: Response) -> Response { response }
 
-#[derive(Copy)]
+#[derive(Copy, Drop)]
+enum LayerState { App, Static(*const u8, fn() -> core::any::TypeId) }
+
+#[derive(Copy, Drop)]
+enum Around { Sync, Async(fn(Request, Next) -> ResponseFuture) }
+
+#[derive(Copy, Drop)]
 pub struct Layer {
+    state: LayerState,
+    around: Around,
+    routed: bool,
     before: fn(&Request) -> Result<(), Response>,
     after: fn(Response) -> Response,
 }
-impl Drop for Layer { fn drop(&mut self) {} }
 
 pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
-    Layer { before: check, after: identity }
+    Layer { state: LayerState::App, around: Around::Sync, routed: false, before: check, after: identity }
 }
 pub fn map_response(map: fn(Response) -> Response) -> Layer {
-    Layer { before: pass, after: map }
+    Layer { state: LayerState::App, around: Around::Sync, routed: false, before: pass, after: map }
 }
 
 #[derive(Copy, Drop)]
@@ -32,7 +42,7 @@ impl<S> WithState<S> {
     pub fn handler<F>(self, call: fn(Router, Request, S) -> F) -> Service<S, F> {
         Service {
             router: self.router, state: self.state, call,
-            layers: [Layer { before: pass, after: identity }; 8], len: 0,
+            layers: [Layer { state: LayerState::App, around: Around::Sync, routed: false, before: pass, after: identity }; 8], len: 0,
         }
     }
 }
@@ -49,8 +59,20 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
         self
     }
 
+    pub fn route_layer(self, mut layer: Layer) -> Self {
+        layer.routed = true;
+        self.layer(layer)
+    }
+
     pub fn validate(&self) -> Result<(), isize> {
         if self.len > 8 { return Err(-28); }
+        if !self.router.has_endpoint() {
+            let mut i = 0usize;
+            while i < self.len {
+                if self.layers[i].routed { return Err(-22); }
+                i += 1;
+            }
+        }
         match self.router.validate() { Ok(()) => Ok(()), Err(_) => Err(-22) }
     }
 
@@ -59,30 +81,174 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
                   layers: self.layers, len: self.len }
     }
 
-    // Last added is outermost. A rejected request bypasses all inner layers.
-    fn finish(&self, mut response: Response, start: usize, method: u8) -> Response {
-        let mut i = start;
-        while i < self.len {
-            let map = self.layers[i].after;
-            response = map(response);
-            i += 1;
-        }
-        response.for_method(method)
-    }
-
-    pub async fn call(&self, request: Request) -> Response {
+    // Last added is outermost. Synchronous chains need no allocations.
+    pub async fn call(&self, mut request: Request) -> Response where S: Any, F: 'static {
         if let Err(_) = self.validate() { return Response::error(Status::Internal); }
         let method = request.method();
         let mut i = self.len;
+        let matched = self.len > 0 && self.router.prepare(&mut request);
         while i > 0 {
             i -= 1;
-            let check = self.layers[i].before;
-            if let Err(response) = check(&request) { return self.finish(response, i + 1, method); }
+            let layer = self.layers[i];
+            if layer.routed && !matched { continue; }
+            if let Err(response) = (layer.before)(&request) {
+                return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
+            }
+            if let Around::Async(around) = layer.around {
+                let response = match Next::new(self, i, matched) {
+                    Ok(next) => around(request, next).await,
+                    Err(_) => Response::error(Status::Internal),
+                };
+                return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
+            }
         }
-        let handler = self.call;
-        let response = handler(self.router, request, self.state).await;
-        self.finish(response, 0, method)
+        let response = match self.router.direct_response(&mut request) {
+            core::Option::Some(response) => response,
+            _ => (self.call)(self.router, request, self.state).await,
+        };
+        finish(&self.layers, response, 0, self.len, matched).for_method(method)
     }
 }
 
+// Only unwind the maps in this segment. Outer middleware may still replace
+// the response, so HEAD suppression belongs to the outermost call.
+fn finish(layers: &[Layer; 8], mut response: Response, start: usize, end: usize, matched: bool) -> Response {
+    let mut i = start;
+    while i < end {
+        if !layers[i].routed || matched { response = (layers[i].after)(response); }
+        i += 1;
+    }
+    response
+}
+
+pub fn from_fn_async(f: fn(Request, Next) -> ResponseFuture) -> Layer {
+    Layer { state: LayerState::App, around: Around::Async(f), routed: false, before: pass, after: identity }
+}
+
+#[macro_export]
+macro_rules! from_fn {
+    ($handler:path) => {{
+        fn wrap(req: $crate::Request, next: $crate::middleware::Next) -> $crate::middleware::ResponseFuture {
+            $crate::middleware::ResponseFuture::new($handler(req, next))
+        }
+        $crate::middleware::from_fn_async(wrap)
+    }};
+}
+
+/// A copyable layer may hold a static reference independent of app state.
+pub fn from_fn_with_state<S: Any>(state: &'static S, f: fn(Request, Next) -> ResponseFuture) -> Layer {
+    let mut layer = from_fn_async(f);
+    layer.state = LayerState::Static(&raw const *state as *const u8, core::any::TypeId::of::<S>);
+    layer
+}
+
+#[macro_export]
+macro_rules! from_fn_with_state {
+    ($state:expr, $handler:path) => {{
+        fn wrap(req: $crate::Request, next: $crate::middleware::Next) -> $crate::middleware::ResponseFuture {
+            $crate::middleware::ResponseFuture::new($handler(req, next))
+        }
+        $crate::middleware::from_fn_with_state($state, wrap)
+    }};
+}
+
 impl<S: Drop, F> Drop for Service<S, F> { fn drop(&mut self) {} }
+
+/// Default response when there is no application handler for a router.
+#[derive(Drop)]
+pub struct Unhandled { status: Status }
+
+impl Future for Unhandled {
+    type Output = Response;
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Response> {
+        Poll::Ready(Response::error(core::mem::replace(&mut self.status, Status::Internal)))
+    }
+    fn finish(pin self) {}
+}
+
+fn unhandled(router: Router, request: Request, _state: ()) -> Unhandled {
+    let status = match router.recognize(&request) {
+        Err(e) => e,
+        Ok(_) => Status::Internal,
+    };
+    Unhandled { status }
+}
+
+impl Router {
+    /// Serve a table of directly mounted services. Use with_state().handler()
+    /// instead for a table that also dispatches application handler IDs.
+    pub fn into_service(self) -> Service<(), Unhandled> {
+        self.with_state(()).handler(unhandled)
+    }
+
+    pub async fn oneshot(self, mut request: Request) -> Response {
+        // Axum finalizes HEAD for path fallbacks here. Direct routes
+        // and mounted services defer suppression to the HTTP transport.
+        match self.recognize_mut(&mut request) {
+            Ok(route) => match route.call_service() {
+                core::Option::Some(response) => {
+                    if route.is_path_fallback() { response.for_request(route.request()) } else { response }
+                }
+                core::Option::None => Response::error(Status::Internal),
+            },
+            Err(e) => Response::error(e),
+        }
+    }
+}
+
+use crate::extract::{ConnectInfo, connect_info::Connected};
+use core::any::Any;
+
+pub struct IntoMakeServiceWithConnectInfo<S, F, C> { service: Service<S, F>, marker: [C; 0] }
+impl<S: Drop, F, C: Drop> Drop for IntoMakeServiceWithConnectInfo<S, F, C> { fn drop(&mut self) {} }
+
+impl<S, F> Service<S, F> {
+    pub fn into_make_service(self) -> Self { self }
+    pub fn into_make_service_with_connect_info<C>(self) -> IntoMakeServiceWithConnectInfo<S, F, C> {
+        IntoMakeServiceWithConnectInfo { service: self, marker: [] }
+    }
+}
+impl Router {
+    pub fn into_make_service(self) -> Service<(), Unhandled> { self.into_service() }
+    pub fn into_make_service_with_connect_info<C>(self) -> IntoMakeServiceWithConnectInfo<(), Unhandled, C> {
+        self.into_service().into_make_service_with_connect_info::<C>()
+    }
+}
+
+pub trait RequestInfo {
+    fn insert_into(&self, request: &mut Request) -> Result<(), isize>;
+}
+impl RequestInfo for () {
+    fn insert_into(&self, _: &mut Request) -> Result<(), isize> { Ok(()) }
+}
+impl<C: Any + Copy + Drop> RequestInfo for ConnectInfo<C> {
+    fn insert_into(&self, request: &mut Request) -> Result<(), isize> {
+        match request.extensions_mut().insert(*self) { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+}
+
+pub trait MakeService<A> {
+    type State: Any + Copy + Drop + 'static;
+    type Output: Future<Output = Response> + Drop + 'static;
+    type Info: RequestInfo + Drop + 'static;
+    fn service(&self) -> &Service<Self::State, Self::Output>;
+    fn connect_info(&self, addr: A) -> Self::Info;
+}
+
+impl<A: Drop, S: Any + Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static>
+    MakeService<A> for Service<S, F> {
+    type State = S;
+    type Output = F;
+    type Info = ();
+    fn service(&self) -> &Service<S, F> { self }
+    fn connect_info(&self, _: A) {}
+}
+
+impl<A, S: Any + Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
+    C: Any + Copy + Drop + Connected<A>> MakeService<A> for IntoMakeServiceWithConnectInfo<S, F, C> {
+    type State = S;
+    type Output = F;
+    type Info = ConnectInfo<C>;
+    fn service(&self) -> &Service<S, F> { &self.service }
+    fn connect_info(&self, addr: A) -> ConnectInfo<C> { ConnectInfo(C::connect_info(addr)) }
+}

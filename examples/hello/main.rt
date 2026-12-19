@@ -7,7 +7,7 @@ use rokio::net::TcpListener;
 use rokio::task::yield_now;
 use rokio::runtime::Runtime;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Drop)]
 struct Item { id: u32, active: bool }
 
 // JSON is an application dependency. The router only handles bytes.
@@ -78,7 +78,7 @@ async fn handle(app: &Router, request: &Request) -> Response {
         6 => {
             let mut bytes = [0u8; 1024];
             match request.body(&mut bytes) {
-                Ok(n) => Response::builder().status(201).header(b"X-Mode", b"echo").body(&bytes, n),
+                Ok(n) => (201u16, [(b"X-Mode", b"echo")], Response::builder().body(&bytes, n)).into_response(),
                 Err(status) => status.into_response(),
             }
         }

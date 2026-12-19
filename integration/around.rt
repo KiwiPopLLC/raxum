@@ -1,0 +1,144 @@
+use super::{request, status};
+use raxum::{Router, Request, Response, Status, Extension};
+use raxum::routing::get;
+use raxum::middleware::{Next, from_fn, map_response};
+use rokio::sync::oneshot;
+
+fn reply(status: u16) -> Response { Response::builder().status(status).body(b"ok", 2) }
+
+async fn auth(mut req: Request, next: Next) -> Response {
+    rokio::task::yield_now().await;
+    let state = match next.state::<u32>() { Ok(v) => *v, _ => return reply(500) };
+    if let Ok(_) = next.state::<i32>() { return reply(500); }
+    if let Err(_) = req.header(b"x-user") { return reply(401); }
+    if let Err(_) = req.extensions_mut().insert(state) { return reply(500); }
+    let response = next.run(req).await;
+    rokio::task::yield_now().await;
+    match status(response) { 201 => reply(202), 405 => reply(405), _ => reply(500) }
+}
+
+fn guard(req: &Request) -> Result<(), Response> {
+    match req.extract_parts::<Extension<u32>>() {
+        Ok(Extension(37)) => Ok(()), _ => Err(reply(403)),
+    }
+}
+
+static LABEL: u16 = 5;
+
+async fn inner(mut req: Request, next: Next) -> Response {
+    let delta = match next.state::<u16>() { Ok(n) => *n as u32, _ => return reply(500) };
+    if let Ok(_) = next.state::<u32>() { return reply(500); }
+    match req.extensions_mut().get_mut::<u32>() {
+        core::Option::Some(value) => *value += delta,
+        _ => return reply(500),
+    }
+    next.run(req).await
+}
+
+fn created(response: Response) -> Response {
+    if response.bytes[9] == 50 && response.bytes[11] == 48 { return reply(201); }
+    response
+}
+
+async fn application(req: Request, next: Next) -> Response {
+    match next.state::<u32>() { Ok(v) => if *v != 37 { return reply(500); }, _ => return reply(500) }
+    next.run(req).await
+}
+
+async fn deny(_req: Request, _next: Next) -> Status { Status::BadRequest }
+
+async fn handler(router: Router, req: Request, _: u32) -> Response {
+    rokio::task::yield_now().await;
+    if let Err(e) = router.recognize(&req) { return Response::error(e); }
+    match req.extract_parts::<Extension<u32>>() {
+        Ok(Extension(42)) => reply(200), _ => reply(500),
+    }
+}
+
+async fn slow(_router: Router, req: Request, _: ()) -> Response {
+    rokio::time::sleep(1000).await;
+    if req.extensions().is_empty() { return Response::error(Status::Internal); }
+    reply(200)
+}
+
+pub async fn forward(req: Request, next: Next) -> Response {
+    rokio::task::yield_now().await;
+    let response = next.run(req).await;
+    rokio::task::yield_now().await;
+    response
+}
+
+async fn cancellation() -> u8 {
+    let app = Router::new().route(b"/", get(1)).with_state(()).handler(slow)
+        .layer(raxum::from_fn!(forward)).layer(raxum::from_fn!(forward));
+    let (tx, rx) = match oneshot::owned_channel::<u8>() { Ok(pair) => pair, _ => return 203 };
+    let mut req = request(b"GET / HTTP/1.1\r\n\r\n");
+    if let Err(_) = req.extensions_mut().insert(rx) { return 204; }
+    if let Ok(_) = rokio::time::timeout(5, app.call(req)).await { return 205; }
+    if !tx.is_closed() { return 206; }
+    0
+}
+
+pub async fn run() -> u8 {
+    let n = headers().await; if n != 0 { return n; }
+    let app = Router::new().route(b"/", get(1)).with_state(37u32).handler(handler)
+        .route_layer(map_response(created))
+        .route_layer(raxum::from_fn!(application))
+        .route_layer(raxum::from_fn_with_state!(&LABEL, inner))
+        .route_layer(from_fn(guard))
+        .route_layer(raxum::from_fn!(auth))
+        .layer(raxum::from_fn!(forward));
+    if status(app.call(request(b"GET / HTTP/1.1\r\n\r\n")).await) != 401 { return 197; }
+    if status(app.call(request(b"GET /missing HTTP/1.1\r\n\r\n")).await) != 404 { return 198; }
+    if status(app.call(request(b"POST / HTTP/1.1\r\nX-User: a\r\n\r\n")).await) != 405 { return 199; }
+    if status(app.call(request(b"GET / HTTP/1.1\r\nX-User: a\r\n\r\n")).await) != 202 { return 200; }
+    let head = app.call(request(b"HEAD / HTTP/1.1\r\nX-User: a\r\n\r\n")).await;
+    if head.len < 4 || head.bytes[head.len - 1] != 10 { return 201; }
+    if status(head) != 202 { return 202; }
+    let blocked = app.layer(raxum::from_fn!(deny));
+    if status(blocked.call(request(b"GET / HTTP/1.1\r\n\r\n")).await) != 400 { return 234; }
+    cancellation().await
+}
+
+async fn insert_header(mut req: Request, next: Next) -> Response {
+    if let Err(_) = req.headers_mut().insert(b"x-axum-test", b"ok") { return reply(500); }
+    let mut res = next.run(req).await;
+    if let Err(_) = res.headers_mut().insert(b"x-middleware", b"done") { return reply(500); }
+    res
+}
+
+fn check_header(path: &raxum::routing::MatchedPath<'_>) -> Response {
+    match path.request().header(b"X-Axum-Test") {
+        Ok(value) => Response::text(&value.bytes, value.len), _ => reply(500),
+    }
+}
+
+async fn headers() -> u8 {
+    if core::mem::size_of::<raxum::middleware::ResponseFuture>() >= 64 { return 207; }
+    let app = Router::new().route_service(b"/", check_header).into_service()
+        .layer(raxum::from_fn!(insert_header));
+    let mut res = app.call(request(b"GET / HTTP/1.1\r\nX-Axum-Test: no\r\nx-axum-test: bad\r\n\r\n")).await;
+    if res.len < 2 || res.bytes[res.len-2] != 111 || res.bytes[res.len-1] != 107 { return 208; }
+    match res.header(b"X-Middleware") { Ok(v) => if !v.is(b"done") { return 209; }, _ => return 210 }
+    match res.headers_mut().insert(b"x-middleware", &[65u8; 2048]) { Err(Status::TooLarge) => {}, _ => return 211 }
+    match res.header(b"X-Middleware") { Ok(v) => if !v.is(b"done") { return 212; }, _ => return 213 }
+    match res.headers_mut().remove(b"X-MIDDLEWARE") { Ok(true) => {}, _ => return 214 }
+    if let Ok(_) = res.header(b"x-middleware") { return 215; }
+    if !res.enable_keep_alive(raxum::http::Method::GET) { return 216; }
+    let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX: old\r\n\r\n3\r\na\0b\r\n0\r\nResult: ok\r\n\r\n");
+    match req.headers_mut().append(b"x", b"new") { Ok(true) => {}, _ => return 217 }
+    match req.header(b"x") { Ok(v) => if !v.is(b"old") { return 218; }, _ => return 219 }
+    match req.headers_mut().insert(b"X", b"0") { Ok(true) => {}, _ => return 220 }
+    if let Ok(_) = req.headers_mut().insert(b"x", b"bad\r\nx: fake") { return 221; }
+    if let Ok(_) = req.headers_mut().insert(b"Content-Length", b"0") { return 222; }
+    if let Ok(_) = req.headers_mut().remove(b"transfer-encoding") { return 223; }
+    if let Ok(_) = req.headers_mut().append(b"bad ", b"name") { return 224; }
+    match req.headers_mut().insert(b"X", &[65u8; 4096]) { Err(Status::TooLarge) => {}, _ => return 225 }
+    match req.header(b"x") { Ok(v) => if !v.is(b"0") { return 226; }, _ => return 227 }
+    match req.headers_mut().remove(b"x") { Ok(true) => {}, _ => return 228 }
+    if let Ok(_) = req.header(b"X") { return 229; }
+    match req.trailer(b"result") { Ok(v) => if !v.is(b"ok") { return 230; }, _ => return 231 }
+    let mut data = [0u8; 3];
+    match req.body(&mut data) { Ok(3) => if data[0] != 97 || data[1] != 0 || data[2] != 98 { return 232; }, _ => return 233 }
+    0
+}

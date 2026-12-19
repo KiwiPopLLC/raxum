@@ -1,6 +1,27 @@
 //! Small owned values. Percent decoding is applied after splitting on delimiters.
+pub use crate::extensions::{ConnectInfo, Extension};
+pub mod connect_info { pub use crate::extensions::{Connected, ConnectInfo, MockConnectInfo}; }
 pub use crate::http::Request;
 use crate::http::{Method, Status, same, token};
+
+/// Limit decoded bytes consumed by buffered extractors. Disabling this
+/// policy leaves the independent HTTP framing and storage bounds in place.
+#[derive(Copy, Drop)]
+pub struct DefaultBodyLimit { pub(crate) bytes: usize }
+impl DefaultBodyLimit {
+    pub fn max(bytes: usize) -> Self { DefaultBodyLimit { bytes } }
+    pub fn disable() -> Self { Self::max(4096) }
+}
+
+// A borrowed view of the decoded bytes without an additional copy.
+pub type Bytes<'a> = Raw<'a>;
+impl<'a> FromRequest<'a> for Raw<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        if let Err(e) = req.check_body_limit() { return Err(e); }
+        Ok(Raw { slash: false, req, start: req.head, end: req.head + req.body_len })
+    }
+}
 
 #[derive(Drop)]
 pub struct Param {
@@ -31,17 +52,21 @@ impl Param {
     }
 
     pub(crate) fn decode(req: &Request, from: usize, end: usize, form: bool) -> Result<Param, Status> {
+        Param::decode_bytes(req, from, end, form, false)
+    }
+
+    pub(crate) fn decode_bytes(req: &Request, from: usize, end: usize, form: bool, literal_percent: bool) -> Result<Param, Status> {
         let mut i = from;
         let mut out = Param { bytes: [0u8; 128], len: 0 };
         while i < end {
             let mut b = req.bytes[i];
             if b == b'%' {
-                if end - i < 3 { return Err(Status::BadRequest); }
-                let high = nibble(req.bytes[i + 1]);
-                let low = nibble(req.bytes[i + 2]);
-                if high >= 16 || low >= 16 { return Err(Status::BadRequest); }
-                b = high * 16 + low;
-                i += 2;
+                let high = if end - i >= 3 { nibble(req.bytes[i + 1]) } else { 16 };
+                let low = if end - i >= 3 { nibble(req.bytes[i + 2]) } else { 16 };
+                if high < 16 && low < 16 {
+                    b = high * 16 + low;
+                    i += 2;
+                } else if !literal_percent { return Err(Status::BadRequest); }
             } else if form && b == b'+' {
                 b = 32;
             }
@@ -63,8 +88,8 @@ impl Param {
         true
     }
 
-    /// Match a media type without its parameters. Allow a structured suffix
-    /// such as "+json" only when the caller requests that behavior.
+    /// Match a bare form type or, in suffix mode, a parsed MIME subtype
+    /// or its last structured suffix (as used by the JSON extractor).
     pub fn is_media_type<const N: usize, const M: usize>(
         &self, major: &[u8; N], subtype: &[u8; M], suffix: bool,
     ) -> bool {
@@ -72,16 +97,54 @@ impl Param {
             || !same(&self.bytes, 0, N, major) { return false; }
         let start = N + 1;
         let mut end = start;
+        let mut plus = start;
         while end < self.len && token(self.bytes[end]) {
-            if self.bytes[end] == b'*' { return false; }
+            if self.bytes[end] == b'+' && end > start { plus = end; }
             end += 1;
+        }
+        if suffix {
+            if !self.mime_parameters(end) { return false; }
+            if plus > start {
+                return same(&self.bytes, start, plus, subtype)
+                    || same(&self.bytes, plus + 1, end, subtype);
+            }
+            return same(&self.bytes, start, end, subtype);
         }
         let mut i = end;
         while i < self.len && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
         if i < self.len && self.bytes[i] != b';' { return false; }
-        same(&self.bytes, start, end, subtype) || (suffix && M < end - start
-            && end - M > start + 1 && self.bytes[end - M - 1] == b'+'
-            && same(&self.bytes, end - M, end, subtype))
+        same(&self.bytes, start, end, subtype)
+    }
+
+    // A semicolon inside a quoted parameter is data. Validate the whole
+    // header before accepting the subtype, including unused parameters.
+    fn mime_parameters(&self, mut i: usize) -> bool {
+        while i < self.len {
+            if self.bytes[i] != b';' { return false; }
+            i += 1;
+            while i < self.len && self.bytes[i] == 32 { i += 1; }
+            if i == self.len { return true; }
+            let key = i;
+            while i < self.len && token(self.bytes[i]) { i += 1; }
+            if i == key || i == self.len || self.bytes[i] != b'=' { return false; }
+            i += 1;
+            if i < self.len && self.bytes[i] == 34 {
+                i += 1;
+                let start = i;
+                while i < self.len && (i == start || self.bytes[i] != 34) {
+                    if self.bytes[i] < 32 || self.bytes[i] > 126 { return false; }
+                    i += 1;
+                }
+                if i == self.len { return false; }
+                i += 1;
+                while i < self.len && self.bytes[i] == 32 { i += 1; }
+            } else {
+                let start = i;
+                while i < self.len && token(self.bytes[i]) { i += 1; }
+                if i == start && i < self.len { return false; }
+            }
+        }
+        true
     }
 
     pub fn as_u32(&self) -> Result<u32, Status> {
@@ -135,12 +198,220 @@ impl Request {
     }
 
     pub fn form<const N: usize>(&self, key: &[u8; N]) -> Result<Param, Status> {
+        match self.raw_form() {
+            Ok(raw) => field(self, raw.start, raw.end, key),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A borrowed, undecoded range of a complete request.
+#[derive(Drop)]
+pub struct Raw<'a> { slash: bool, req: &'a Request, start: usize, end: usize }
+
+impl<'a> Raw<'a> {
+    pub(crate) fn uri(req: &'a Request, start: usize) -> Self {
+        // A mount without a trailing slash still has a root URI. Keep
+        // the optional query in the original bytes and prepend only '/'.
+        Raw { slash: start == req.end, req, start, end: req.uri_end }
+    }
+
+    pub fn len(&self) -> usize { self.end - self.start + if self.slash { 1 } else { 0 } }
+
+    fn byte(&self, index: usize) -> u8 {
+        if self.slash {
+            if index == 0 { return b'/'; }
+            return self.req.bytes[self.start + index - 1];
+        }
+        self.req.bytes[self.start + index]
+    }
+
+    pub fn is<const N: usize>(&self, bytes: &[u8; N]) -> bool {
+        if self.len() != N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if self.byte(i) != bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+    pub fn copy_to<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+        if self.len() > N { return Err(Status::TooLarge); }
+        let mut i = 0usize;
+        while i < self.len() {
+            out[i] = self.byte(i);
+            i += 1;
+        }
+        Ok(i)
+    }
+}
+
+impl Request {
+    pub fn original_uri(&self) -> Result<Raw<'_>, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        Ok(Raw { slash: false, req: self, start: self.start, end: self.uri_end })
+    }
+
+    pub fn raw_query(&self) -> Result<core::Option<Raw<'_>>, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        if self.end == self.uri_end { return Ok(core::Option::None); }
+        Ok(core::Option::Some(Raw { slash: false, req: self, start: self.end + 1, end: self.uri_end }))
+    }
+
+    pub fn raw_form(&self) -> Result<Raw<'_>, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        if self.method() == Method::GET || self.method() == Method::HEAD {
+            let start = if self.end == self.uri_end { self.end } else { self.end + 1 };
+            return Ok(Raw { slash: false, req: self, start, end: self.uri_end });
+        }
         let media = match self.header(b"Content-Type") {
             Ok(p) => p, Err(_) => return Err(Status::UnsupportedMediaType),
         };
         if !media.is_media_type(b"application", b"x-www-form-urlencoded", false) {
             return Err(Status::UnsupportedMediaType);
         }
-        field(self, self.head, self.head + self.body_len, key)
+        if let Err(e) = self.check_body_limit() { return Err(e); }
+        Ok(Raw { slash: false, req: self, start: self.head, end: self.head + self.body_len })
     }
+}
+
+/// The request has already been framed, so extractors can run synchronously.
+pub trait FromRequest<'a> {
+    type Rejection;
+    fn from_request(req: &'a Request) -> Result<Self, Self::Rejection>;
+    fn for_handler(req: &'a Request) -> Result<Self, crate::Response>
+        where Self::Rejection: crate::response::IntoResponse {
+        match Self::from_request(req) {
+            Ok(v) => Ok(v), Err(e) => Err(crate::response::IntoResponse::into_response(e)),
+        }
+    }
+}
+
+pub trait OptionalFromRequest<'a> {
+    type Rejection;
+    fn from_request(req: &'a Request) -> Result<core::Option<Self>, Self::Rejection>;
+}
+
+impl<'a, T: OptionalFromRequest<'a>> FromRequest<'a> for core::Option<T> {
+    type Rejection = T::Rejection;
+    fn from_request(req: &'a Request) -> Result<Self, Self::Rejection> {
+        <T as OptionalFromRequest<'a>>::from_request(req)
+    }
+}
+
+impl Request {
+    pub fn extract<'a, T: FromRequest<'a>>(&'a self) -> Result<T, T::Rejection> {
+        T::from_request(self)
+    }
+}
+
+pub trait FromRequestParts<'a> {
+    type Rejection;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Self::Rejection>;
+    fn for_handler(req: &'a Request) -> Result<Self, crate::Response>
+        where Self::Rejection: crate::response::IntoResponse {
+        match Self::from_request_parts(req) {
+            Ok(v) => Ok(v), Err(e) => Err(crate::response::IntoResponse::into_response(e)),
+        }
+    }
+}
+
+impl Request {
+    pub fn extract_parts<'a, T: FromRequestParts<'a>>(&'a self) -> Result<T, T::Rejection> {
+        T::from_request_parts(self)
+    }
+}
+
+#[derive(Drop)]
+pub struct RawQuery<'a>(pub core::Option<Raw<'a>>);
+
+#[derive(Drop)]
+pub struct OriginalUri<'a>(pub Raw<'a>);
+
+#[derive(Drop)]
+pub struct RawForm<'a>(pub Raw<'a>);
+
+impl<'a> FromRequestParts<'a> for RawQuery<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.raw_query() { Ok(value) => Ok(RawQuery(value)), Err(e) => Err(e) }
+    }
+}
+
+impl<'a> FromRequestParts<'a> for OriginalUri<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.original_uri() { Ok(value) => Ok(OriginalUri(value)), Err(e) => Err(e) }
+    }
+}
+
+impl<'a> FromRequest<'a> for RawForm<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        match req.raw_form() { Ok(value) => Ok(RawForm(value)), Err(e) => Err(e) }
+    }
+}
+
+pub mod multipart;
+pub use multipart::Multipart;
+
+pub mod ws;
+pub use ws::WebSocketUpgrade;
+
+impl<'a> FromRequestParts<'a> for crate::http::Uri<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { req.uri() }
+}
+
+// Copy just the requested template. Missing route metadata is a server
+// configuration error for a required extractor, including on a fallback.
+macro_rules! route_path {
+    ($name:ident, $len:ident) => {
+        #[derive(Drop)]
+        pub struct $name(Param);
+        impl $name {
+            pub fn as_str(&self) -> &Param { &self.0 }
+        }
+        impl<'a> FromRequestParts<'a> for $name {
+            type Rejection = Status;
+            fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+                if req.route.$len == 0 { return Err(Status::Internal); }
+                match Param::raw(&req.route.pattern, 0, req.route.$len) {
+                    Ok(p) => Ok($name(p)), Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+
+route_path!(MatchedPath, matched);
+route_path!(NestedPath, nested);
+
+/// Project a handler's state from the router's shared application state.
+pub trait FromRef<S> { fn from_ref(state: &S) -> Self; }
+
+impl<S: core::Copy> FromRef<S> for S {
+    fn from_ref(state: &S) -> Self { *state }
+}
+
+#[derive(Copy, Drop)]
+pub struct State<S>(pub S);
+
+// Let a handler inspect an extractor's rejection instead of short-circuiting.
+impl<'a, T: FromRequest<'a>> FromRequest<'a> for Result<T, T::Rejection> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> { Ok(T::from_request(req)) }
+}
+
+impl<'a, T: FromRequestParts<'a>> FromRequestParts<'a> for Result<T, T::Rejection> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { Ok(T::from_request_parts(req)) }
+}
+
+impl<S> core::ops::Deref for State<S> {
+    type Target = S;
+    fn deref(&self) -> &S { &self.0 }
+}
+impl<S> core::ops::DerefMut for State<S> {
+    fn deref_mut(&mut self) -> &mut S { &mut self.0 }
 }

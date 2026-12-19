@@ -1,0 +1,63 @@
+//! Stop accepting on Ctrl+C or SIGTERM and let active handlers finish.
+use raxum::{Router, Request, Response};
+use raxum::routing::get;
+use rokio::net::TcpListener;
+use rokio::signal::unix::{Signal, SignalKind, signal};
+
+fn write<const N: usize>(bytes: &[u8; N]) -> bool {
+    let mut at = 0usize;
+    while at < N {
+        // This synchronous write borrows the remaining bytes only.
+        let n = unsafe { os::write(1, &raw const bytes[at], N - at) };
+        if n == -4 { continue; }
+        if n <= 0 { return false; }
+        at += n as usize;
+    }
+    true
+}
+
+fn number(port: u16) -> bool {
+    if port >= 10 && !number(port / 10) { return false; }
+    write(&[b'0' + (port % 10) as u8])
+}
+
+async fn handle(app: Router, req: Request, state: ()) -> Response {
+    match app.recognize(&req) {
+        Ok(route) => if route.handler == 1 {
+            write(b"started\n");
+            rokio::time::sleep(200).await;
+            Response::text(b"finished", 8)
+        } else { Response::text(b"ok", 2) },
+        Err(status) => Response::error(status),
+    }
+}
+
+async fn stop(mut interrupt: Signal, mut terminate: Signal, outcome: &mut u8) {
+    let received = match rokio::future::select(interrupt.recv(), terminate.recv(), true).await {
+        rokio::future::Either::First(r) => r,
+        rokio::future::Either::Second(r) => r,
+    };
+    if let Ok(core::Option::Some(())) = received {
+        *outcome = 0;
+        write(b"stopping\n");
+    }
+}
+
+async fn run() -> u8 {
+    let interrupt = match signal(SignalKind::interrupt()) { Ok(s) => s, Err(_) => return 1 };
+    let terminate = match signal(SignalKind::terminate()) { Ok(s) => s, Err(_) => return 2 };
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 3 };
+    let addr = match listener.local_addr() { Ok(a) => a, Err(_) => return 4 };
+    if !number(addr.port()) || !write(b"\n") { return 5; }
+    let app = Router::new().route(b"/slow", get(1)).route(b"/health", get(2))
+        .with_state(()).handler(handle);
+    let mut outcome = 6u8;
+    let shutdown = stop(interrupt, terminate, &mut outcome);
+    match raxum_rokio::serve_with_graceful_shutdown(&listener, app, shutdown).await {
+        Ok(()) => outcome, Err(_) => 7,
+    }
+}
+
+fn main() -> u8 {
+    match rokio::block_on(run()) { Ok(rc) => rc, _ => 8 }
+}

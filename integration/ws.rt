@@ -1,0 +1,47 @@
+use core::Option::{Some, None};
+use raxum_rokio::ws::{receive, Error, Message, Payload};
+use rokio::io::{duplex, DuplexStream, AsyncReadExt, AsyncWriteExt};
+use rokio::time::timeout;
+
+async fn write<const N: usize>(io: &mut DuplexStream, bytes: &[u8; N]) -> bool {
+    match io.write_all(bytes, N).await { Ok(()) => true, _ => false }
+}
+
+pub async fn run() -> u8 {
+    let (io, mut peer) = match duplex(512) { Ok(v) => v, _ => return 151 };
+    // The first fragment and incomplete ping arrive with the HTTP request.
+    if !write(&mut peer, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n\x01\x81abcd\x83\x89\x81ab").await { return 152; }
+    let pending = match receive(io).await { Ok(p) => p, _ => return 153 };
+    let mut ws = match pending.on_upgrade().await { Ok(s) => s, _ => return 154 };
+    let mut headers = [0u8; 129];
+    if let Err(_) = peer.read_exact(&mut headers).await { return 155; }
+    if let Ok(_) = timeout(2, ws.recv()).await { return 156; }
+    if !write(&mut peer, b"cdA\x80\x82abcd\xe3\xce\x88\x82abcdb\x8a").await { return 157; }
+    match ws.recv().await {
+        Some(Ok(Message::Ping(p))) => if p.len != 1 || p.bytes[0] != 32 { return 158; },
+        _ => return 159,
+    }
+    match ws.recv().await {
+        Some(Ok(Message::Text(p))) => if p.len != 3 || p.bytes[0] != 226 || p.bytes[1] != 130 || p.bytes[2] != 172 { return 160; },
+        _ => return 161,
+    }
+    match ws.recv().await { Some(Ok(Message::Close(_))) => {}, _ => return 162 }
+    if let Some(_) = ws.recv().await { return 163; }
+    let mut replies = [0u8; 7];
+    if let Err(_) = peer.read_exact(&mut replies).await { return 164; }
+    let mut i = 0usize;
+    while i < 7 {
+        if replies[i] != b"\x8a\x01 \x88\x02\x03\xe8"[i] { return 165; }
+        i += 1;
+    }
+
+    let (server, mut client) = match duplex(512) { Ok(v) => v, _ => return 166 };
+    if !write(&mut client, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await { return 167; }
+    let upgrade = match receive(server).await { Ok(p) => p, _ => return 168 };
+    let mut socket = match upgrade.on_upgrade().await { Ok(s) => s, _ => return 169 };
+    let mut full = Payload::empty();
+    full.len = 4096;
+    if let Ok(_) = timeout(2, socket.send(Message::Binary(full))).await { return 170; }
+    match socket.send(Message::Binary(Payload::empty())).await { Err(Error::Closed) => {}, _ => return 171 }
+    match socket.recv().await { None => 0, _ => 172 }
+}

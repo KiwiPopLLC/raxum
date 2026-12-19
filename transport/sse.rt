@@ -1,0 +1,95 @@
+//! A channel-backed SSE response. The task owns both ends it operates,
+//! so cancellation cannot leave a partially written socket in a pool.
+use core::Option::{self, Some, None};
+use raxum::response::sse::{Event, EventError};
+use raxum::http::Method;
+use raxum::{Request, Response, Status};
+use rokio::io::{AsyncWrite, AsyncWriteExt};
+use rokio::sync::mpsc::{Receiver, error::RecvError};
+use rokio::time::{Duration, IntoDuration, timeout};
+
+#[derive(Copy, Drop)]
+pub struct KeepAlive { interval: Duration, event: Event }
+
+impl KeepAlive {
+    pub fn new() -> Self {
+        KeepAlive { interval: Duration::from_secs(15), event: Event::raw(b":\n\n") }
+    }
+    pub fn interval<D: IntoDuration>(mut self, duration: D) -> Self {
+        self.interval = duration.into_duration();
+        self
+    }
+    pub fn event(mut self, value: Event) -> Self { self.event = value; self }
+    pub fn text(self, value: &str) -> Self { self.event(Event::default().comment(value)) }
+}
+
+#[derive(Drop)]
+pub enum Error { Io(isize), Event(EventError), ZeroInterval }
+
+#[derive(Drop)]
+pub struct Sse<'a, const N: usize> {
+    events: Receiver<'a, Event, N>,
+    keep_alive: Option<KeepAlive>,
+}
+
+impl<'a, const N: usize> Sse<'a, N> {
+    pub fn new(events: Receiver<'a, Event, N>) -> Self { Sse { events, keep_alive: None } }
+
+    pub fn keep_alive(mut self, settings: KeepAlive) -> Self {
+        self.keep_alive = Some(settings);
+        self
+    }
+
+    /// Send one response and close the connection. HTTP/1.0 uses EOF
+    /// framing. Only HTTP/1.1 uses a final zero-length chunk.
+    pub async fn reply<I: AsyncWrite + Drop>(mut self, mut io: I, req: &Request) -> Result<(), Error> {
+        if let Some(settings) = &self.keep_alive {
+            if settings.interval.is_zero() { return Err(Error::ZeroInterval); }
+            if let Err(e) = settings.event.finalize() { return Err(Error::Event(e)); }
+        }
+        let chunked = !req.is_http_10();
+        let head = req.method() == Method::HEAD;
+        if !head && req.method() != Method::GET {
+            let mut response = Response::error(Status::Allow(3));
+            if !chunked { response.use_http_10(); }
+            if let Err(e) = io.write_all(&response.bytes, response.len).await { return Err(Error::Io(e)); }
+            return finish(&mut io).await;
+        }
+        if let Err(e) = super::framing::start(&mut io, chunked, head).await { return Err(Error::Io(e)); }
+        if let Err(e) = super::framing::send(&mut io,
+            b"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").await {
+            return Err(Error::Io(e));
+        }
+        if head { return finish(&mut io).await; }
+        if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+        loop {
+            // recv is cancellation safe. Poll queued events and sender EOF
+            // before the timer. Never race a timer against an in-flight write.
+            let next = match &self.keep_alive {
+                None => self.events.recv().await,
+                Some(settings) => match timeout(settings.interval, self.events.recv()).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(settings.event),
+                },
+            };
+            let event = match next {
+                Ok(v) => v,
+                Err(RecvError::Disconnected) => break,
+                Err(RecvError::Io(e)) => return Err(Error::Io(e)),
+            };
+            let (bytes, len) = match event.finalize() {
+                Ok(frame) => frame, Err(e) => return Err(Error::Event(e)),
+            };
+            if let Err(e) = super::framing::data(&mut io, chunked, &bytes, len).await {
+                return Err(Error::Io(e));
+            }
+        }
+        if let Err(e) = super::framing::end(&mut io, chunked).await { return Err(Error::Io(e)); }
+        finish(&mut io).await
+    }
+}
+
+async fn finish<I: AsyncWrite>(io: &mut I) -> Result<(), Error> {
+    if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+    match io.shutdown().await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
+}

@@ -1,4 +1,6 @@
+mod ws;
 //! Native loopback checks against the public hello application.
+mod events;
 use rokio::net::{TcpListener, TcpStream};
 use rokio::runtime::Runtime;
 use rokio::time::timeout;
@@ -31,7 +33,13 @@ async fn exchange<const N: usize, const M: usize>(
         while i < n { received[len + i] = scratch[i]; i += 1; }
         len += n;
     }
-    if len < 12 || !contains(&received, len, b"HTTP/1.1 ") { return false; }
+    if len < 12 || !contains(&received, 7, b"HTTP/1.") { return false; }
+    let mut parsed = raxum::Request::new();
+    let minor = match parsed.push(request, N) {
+        Ok(true) => if parsed.is_http_10() { b'0' } else { b'1' },
+        _ => b'1',
+    };
+    if received[7] != minor || received[8] != b' ' { return false; }
     let status = (received[9] as u16 - 48) * 100 + (received[10] as u16 - 48) * 10
         + (received[11] as u16 - 48);
     if status != expected || !contains(&received, len, snippet) { return false; }
@@ -43,6 +51,8 @@ async fn exchange<const N: usize, const M: usize>(
 }
 
 async fn checks(port: u16) -> u8 {
+    let sockets = ws::run().await; if sockets != 0 { return sockets; }
+    let rc = events::run().await; if rc != 0 { return rc; }
     let mut idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 1 };
     if let Err(_) = idle.write_all(b"GET /hello/Ki", 13).await { return 2; }
     if !exchange(port, b"GET /hello/Kiwi HTTP/1.1\r\nHost: localhost\r\n\r\n", 200, b"{\"message\":\"Hello, Kiwi!\"}").await { return 3; }
@@ -70,7 +80,7 @@ async fn checks(port: u16) -> u8 {
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nHost: twice\r\n\r\n", 400, b"Connection: close").await { return 25; }
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nx : value\r\n\r\n", 400, b"Connection: close").await { return 26; }
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nfold: start\r\n rest\r\n\r\n", 400, b"Connection: close").await { return 27; }
-    if !exchange(port, b"POST /body HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", 417, b"Connection: close").await { return 28; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", 201, b"HTTP/1.0 201").await { return 28; }
     if !exchange(port, b"POST /body HTTP/1.0\r\nContent-Length: 4097\r\n\r\n", 413, b"Connection: close").await { return 29; }
     if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 415, b"Connection: close").await { return 30; }
     if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 200, b"{\"message\":\"Hello, A&B C!\"}").await { return 31; }
@@ -78,6 +88,8 @@ async fn checks(port: u16) -> u8 {
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"active\":5,\"id\":42}", 422, b"422 Unprocessable Entity").await { return 33; }
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: application/problem+json\r\nContent-Length: 6\r\n\r\n{\"id\":", 400, b"Connection: close").await { return 34; }
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}", 415, b"Connection: close").await { return 35; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nab\r\n3\r\n\0cd\r\n0\r\n\r\n", 201, b"\r\n\r\nab\0cd").await { return 46; }
+    if !exchange(port, b"POST /json HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n{\"active\":\r\nd\r\ntrue,\"id\":42}\r\n0\r\n\r\n", 200, b"{\"id\":42,\"active\":true}").await { return 47; }
     let end = b"wi HTTP/1.0\r\n\r\n";
     if let Err(_) = idle.write_all(end, 15).await { return 40; }
     let mut buf = [0u8; 256];

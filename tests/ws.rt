@@ -1,0 +1,127 @@
+use raxum::extract::{FromRequestParts, WebSocketUpgrade};
+use raxum::Response;
+
+fn exact<const N: usize>(res: &Response, expected: &[u8; N]) -> bool {
+    if res.len != N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if res.bytes[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn run() -> u8 {
+    let rc = negotiation(); if rc != 0 { return rc; }
+    let req = super::request(b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: other, chat\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    if !req.requests_websocket() || !req.keep_alive() { return 122; }
+    let closing = super::request(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n");
+    if !closing.requests_websocket() || closing.keep_alive() { return 123; }
+    let up = match WebSocketUpgrade::from_request_parts(&req) { Ok(u) => u, Err(_) => return 101 };
+    let selected = up.protocol(b"CHAT").protocol(b"chat").protocol(b"other");
+    if !exact(&selected.response(), b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n") { return 102; }
+    let code = headers(&selected);
+    if code != 0 { return code; }
+    let mut decoder = selected.max_frame_size(2).max_message_size(3).accept_unmasked_frames(true).decoder();
+    let bytes = b"\x01\x02ab\x89\x00\x00\x01c\x80";
+    let mut i = 0usize;
+    while i < 10 {
+        match decoder.push(bytes[i]) {
+            Ok(core::Option::Some(Message::Ping(p))) => if i != 5 || p.len != 0 { return 113; },
+            Ok(core::Option::None) => if i == 5 { return 114; },
+            _ => return 115,
+        }
+        i += 1;
+    }
+    match decoder.push(1) { Err(Error::Capacity) => {}, _ => return 116 }
+    let up = match WebSocketUpgrade::from_request_parts(&req) { Ok(u) => u, Err(_) => return 117 };
+    let choices = [*b"CHAT", *b"chat"];
+    let limited = up.protocols(&choices).max_frame_size(1);
+    match limited.selected_protocol() { core::Option::Some(p) => if p.bytes[0] != 99 { return 118; }, _ => return 119 }
+    let mut small = limited.decoder();
+    if let Err(_) = small.push(130) { return 120; }
+    match small.push(130) { Err(Error::Capacity) => {}, _ => return 121 }
+    let bad = super::request(b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZR==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    if let Ok(_) = WebSocketUpgrade::from_request_parts(&bad) { return 103; }
+    frames()
+}
+
+use raxum::extract::ws::{Decoder, Error, Message, Payload};
+fn invalid<const N: usize>(bytes: &[u8; N]) -> bool {
+    let mut decoder = Decoder::new();
+    let mut i = 0usize;
+    while i < N {
+        if let Err(_) = decoder.push(bytes[i]) {
+            return match decoder.push(0) { Err(Error::Closed) => true, _ => false };
+        }
+        i += 1;
+    }
+    false
+}
+
+fn frames() -> u8 {
+    if !invalid(b"\x81\x00") || !invalid(b"\xc1\x80") || !invalid(b"\x80\x80") { return 104; }
+    if !invalid(b"\x09\x80") || !invalid(b"\x89\xfe") || !invalid(b"\x8b\x80") { return 105; }
+    if !invalid(b"\x82\xfe\x00\x7d") || !invalid(b"\x82\xff") || !invalid(b"\x82\xfe\x10\x01") { return 106; }
+    if !invalid(b"\x01\x80abcd\x82\x80") || !invalid(b"\x88\x81abcdX") { return 107; }
+    if !invalid(b"\x81\x81\x00\x00\x00\x00\xff") || !invalid(b"\x88\x82\x00\x00\x00\x00\x03\xed") { return 108; }
+    let mut p = Payload::empty();
+    p.len = 4096;
+    match Message::Binary(p).encode() {
+        Ok(w) => if w.len != 4100 || w.bytes[1] != 126 || w.bytes[2] != 16 || w.bytes[3] != 0 { return 109; },
+        _ => return 110,
+    }
+    if let Ok(_) = Message::Ping(p).encode() { return 111; }
+    p.len = 1;
+    p.bytes[0] = 193;
+    match Message::Text(p).encode() { Err(Error::Utf8(0)) => 0, _ => 112 }
+}
+
+fn headers(upgrade: &WebSocketUpgrade) -> u8 {
+    use raxum::response::{IntoResponse, AppendHeaders};
+    use raxum::Extension;
+    use core::Option::Some;
+    let mut valid = (Extension(42u32), [(b"x-test", b"ok")], upgrade.response()).into_response();
+    if !upgrade.accepts_response(&valid) { return 124; }
+    match valid.extensions_mut().remove::<u32>() { Some(42) => {}, _ => return 125 }
+    let duplicate = (AppendHeaders([(b"Sec-WebSocket-Accept", b"extra")]), upgrade.response()).into_response();
+    if upgrade.accepts_response(&duplicate) { return 126; }
+    let compressed = ([(b"Sec-WebSocket-Extensions", b"permessage-deflate")], upgrade.response()).into_response();
+    if upgrade.accepts_response(&compressed) { return 127; }
+    let mut extra = upgrade.response();
+    extra.len += 1;
+    if upgrade.accepts_response(&extra) { return 128; }
+    let mut broken = upgrade.response();
+    broken.len = 2049;
+    if upgrade.accepts_response(&broken) { return 129; }
+    let mut changed = (403u16, upgrade.response()).into_response();
+    if !changed.enable_keep_alive(raxum::http::Method::GET) { return 130; }
+    let ordinary = (201u16, Extension(7u16), [(b"x", b"1")], Extension(3u16), *b"ok").into_response();
+    match ordinary.extensions().get::<u16>() { Some(v) => if *v != 3 { return 131; }, _ => return 132 }
+    let oversized = Extension([0u8; 4097]).into_response();
+    if oversized.bytes[9] != b'5' || !oversized.extensions().is_empty() { return 133; }
+    0
+}
+
+fn negotiation() -> u8 {
+    use core::Option::Some;
+    let req = super::request(b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: zed, chat, Chat\r\nSec-WebSocket-Protocol: chat, \tcha\r\n\r\n");
+    let mut ws = match WebSocketUpgrade::from_request_parts(&req) { Ok(u) => u, _ => return 1 };
+    let mut offers = ws.requested_protocols();
+    match offers.next() { Some(p) => if !p.is(b"Chat") { return 2; }, _ => return 3 }
+    match offers.next() { Some(p) => if !p.is(b"cha") { return 4; }, _ => return 5 }
+    match offers.next() { Some(p) => if !p.is(b"chat") { return 6; }, _ => return 7 }
+    let last = match offers.next() { Some(p) => p, _ => return 8 };
+    if !last.is(b"zed") { return 9; }
+    if let Some(_) = offers.next() { return 10; }
+    if let Err(_) = ws.set_selected_protocol(last) { return 11; }
+    let mut bad = raxum::Param { bytes: [0u8; 128], len: 1 };
+    bad.bytes[0] = 13;
+    if let Ok(_) = ws.set_selected_protocol(bad) { return 12; }
+    match ws.selected_protocol() { Some(p) => if !p.is(b"zed") { return 13; }, _ => return 14 }
+    let ws = ws.protocols(&[*b"chat", *b"Chat"]);
+    match ws.selected_protocol() { Some(p) => if !p.is(b"chat") { return 15; }, _ => return 16 }
+    let ws = ws.protocols(&[*b"unmatched"]);
+    if let Some(_) = ws.selected_protocol() { return 17; }
+    0
+}

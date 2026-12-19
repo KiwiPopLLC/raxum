@@ -1,0 +1,207 @@
+//! Server-side message assembly. A control frame may interrupt a fragmented
+//! message, including in the middle of a multibyte character.
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub enum Error { Protocol, Capacity, Utf8(usize), Closed, Incomplete, Io(isize) }
+
+#[derive(Copy, Drop)]
+pub struct Payload { pub bytes: [u8; 4096], pub len: usize }
+
+impl Payload {
+    pub fn empty() -> Self { Payload { bytes: [0u8; 4096], len: 0 } }
+    pub fn new<const N: usize>(bytes: &[u8; N], len: usize) -> Result<Self, Error> {
+        if len > N || len > 4096 { return Err(Error::Capacity); }
+        let mut data = Self::empty();
+        while data.len < len {
+            data.bytes[data.len] = bytes[data.len];
+            data.len += 1;
+        }
+        Ok(data)
+    }
+}
+
+#[derive(Drop)]
+pub enum Message { Text(Payload), Binary(Payload), Ping(Payload), Pong(Payload), Close(Payload) }
+
+#[derive(Drop)]
+pub struct Wire { pub bytes: [u8; 4100], pub len: usize }
+
+fn utf8_error<const N: usize>(bytes: &[u8; N], start: usize, len: usize) -> usize
+    requires { start ≤ len && len ≤ N }
+    ensures { result ≤ len }
+{
+    if len > N { return N; }
+    let mut i = start;
+    while i < len {
+        let first = bytes[i];
+        if first < 128 {
+            i += 1;
+        } else {
+            if first < 194 || first > 244 { return i; }
+            let width = if first < 224 { 2usize } else if first < 240 { 3usize } else { 4usize };
+            if width > len - i { return i; }
+            let next = bytes[i + 1];
+            if (first == 224 && next < 160) || (first == 237 && next >= 160)
+                || (first == 240 && next < 144) || (first == 244 && next >= 144) {
+                return i + 1;
+            }
+            let mut j = 1usize;
+            while j < width {
+                if bytes[i + j] < 128 || bytes[i + j] > 191 { return i + j; }
+                j += 1;
+            }
+            i += width;
+        }
+    }
+    len
+}
+
+fn check(op: u8, data: &Payload) -> Result<(), Error> {
+    let len = data.len;
+    if len > 4096 || (op >= 8 && len > 125) { return Err(Error::Capacity); }
+    if op == 1 || op == 8 {
+        let mut start = 0usize;
+        if op == 8 && len != 0 {
+            if len == 1 { return Err(Error::Protocol); }
+            let code = data.bytes[0] as u16 * 256 + data.bytes[1] as u16;
+            if code < 1000 || code == 1004 || code == 1005 || code == 1006
+                || (code > 1014 && code < 3000) || code > 4999 { return Err(Error::Protocol); }
+            start = 2;
+        }
+        let i = utf8_error(&data.bytes, start, len);
+        if i < len { return Err(Error::Utf8(i)); }
+    }
+    Ok(())
+}
+
+impl Message {
+    pub fn is_close(&self) -> bool { match self { Message::Close(_) => true, _ => false } }
+    pub fn encode(&self) -> Result<Wire, Error> {
+        let (op, data) = match self {
+            Message::Text(p) => (1u8, p), Message::Binary(p) => (2u8, p),
+            Message::Close(p) => (8u8, p), Message::Ping(p) => (9u8, p), Message::Pong(p) => (10u8, p),
+        };
+        if let Err(e) = check(op, data) { return Err(e); }
+        let mut wire = Wire { bytes: [0u8; 4100], len: 2 };
+        wire.bytes[0] = 128 + op;
+        if data.len < 126 {
+            wire.bytes[1] = data.len as u8;
+        } else {
+            wire.bytes[1] = 126;
+            wire.bytes[2] = (data.len / 256) as u8;
+            wire.bytes[3] = (data.len % 256) as u8;
+            wire.len = 4;
+        }
+        let mut i = 0usize;
+        while i < data.len { wire.bytes[wire.len + i] = data.bytes[i]; i += 1; }
+        wire.len += data.len;
+        Ok(wire)
+    }
+}
+
+#[derive(Drop)]
+pub struct Decoder {
+    header: [u8; 8],
+    used: usize,
+    needed: usize,
+    remaining: usize,
+    mask: usize,
+    kind: u8,
+    data: Payload,
+    control: Payload,
+    closed: bool,
+    frame_limit: usize,
+    message_limit: usize,
+    unmasked: bool,
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Decoder { header: [0u8; 8], used: 0, needed: 2, remaining: 0, mask: 0, kind: 0,
+            data: Payload::empty(), control: Payload::empty(), closed: false, frame_limit: 4096, message_limit: 4096, unmasked: false }
+    }
+
+    pub(super) fn configured(frame: usize, message: usize, unmasked: bool) -> Self {
+        let mut d = Self::new();
+        d.frame_limit = frame;
+        d.message_limit = message;
+        d.unmasked = unmasked;
+        d
+    }
+
+    /// Feed a client frame one byte at a time. Errors are terminal.
+    pub fn push(&mut self, byte: u8) -> Result<core::Option<Message>, Error> {
+        if self.closed { return Err(Error::Closed); }
+        match self.step(byte) {
+            Ok(v) => Ok(v),
+            Err(e) => { self.closed = true; Err(e) }
+        }
+    }
+
+    fn step(&mut self, byte: u8) -> Result<core::Option<Message>, Error> {
+        if self.used < self.needed {
+            self.header[self.used] = byte;
+            self.used += 1;
+            if self.used == 2 {
+                let first = self.header[0];
+                let op = first & 15;
+                if first & 112 != 0 || (byte < 128 && !self.unmasked) || (op > 2 && op < 8) || op > 10 { return Err(Error::Protocol); }
+                let len = byte & 127;
+                if op >= 8 {
+                    if first < 128 || len > 125 { return Err(Error::Protocol); }
+                } else {
+                    if (op == 0) != (self.kind != 0) { return Err(Error::Protocol); }
+                    if op != 0 { self.kind = op; }
+                }
+                // Every canonical 64-bit length exceeds our capacity.
+                if len == 127 { return Err(Error::Capacity); }
+                self.needed = if len == 126 { 4 } else { 2 };
+                if byte >= 128 { self.needed += 4; }
+                self.remaining = len as usize;
+                self.mask = 0;
+            }
+            if self.used == 4 && self.header[1] & 127 == 126 {
+                self.remaining = self.header[2] as usize * 256 + self.header[3] as usize;
+                if self.remaining < 126 { return Err(Error::Protocol); }
+            }
+            if self.used == 2 && self.header[1] & 127 != 126 || self.used == 4 && self.header[1] & 127 == 126 {
+                if self.remaining > self.frame_limit { return Err(Error::Capacity); }
+                if self.header[0] & 8 == 0 && self.remaining > self.message_limit - self.data.len { return Err(Error::Capacity); }
+            }
+            if self.used < self.needed { return Ok(None); }
+        } else {
+            let decoded = if self.header[1] < 128 { byte }
+                else { byte ^ self.header[self.needed - 4 + self.mask] };
+            self.mask = (self.mask + 1) % 4;
+            let target = if self.header[0] & 8 != 0 { &mut self.control } else { &mut self.data };
+            target.bytes[target.len] = decoded;
+            target.len += 1;
+            self.remaining -= 1;
+        }
+        if self.remaining != 0 { return Ok(None); }
+        self.used = 0;
+        self.needed = 2;
+        if self.header[0] < 128 { return Ok(None); }
+        let mut op = self.header[0] & 15;
+        let data = if op >= 8 {
+            let p = self.control;
+            self.control = Payload::empty();
+            p
+        } else {
+            op = self.kind;
+            self.kind = 0;
+            let p = self.data;
+            self.data = Payload::empty();
+            p
+        };
+        if let Err(e) = check(op, &data) { return Err(e); }
+        match op {
+            1 => Ok(Some(Message::Text(data))),
+            2 => Ok(Some(Message::Binary(data))),
+            8 => { self.closed = true; Ok(Some(Message::Close(data))) }
+            9 => Ok(Some(Message::Ping(data))),
+            _ => Ok(Some(Message::Pong(data))),
+        }
+    }
+}

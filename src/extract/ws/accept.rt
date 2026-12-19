@@ -1,0 +1,73 @@
+// RFC 6455 §4.2.2 mandates SHA-1 for this public challenge response.
+// Only accepts the fixed 24-byte encoded nonce. Never used for authentication.
+fn rotate(x: u32, n: usize) -> u32 { (x << n) | (x >> (32 - n)) }
+fn add(x: u32, y: u32) -> u32 { ((x as u64 + y as u64) & 4294967295u64) as u32 }
+
+pub(super) fn challenge(key: &[u8; 24]) -> [u8; 28] {
+    let mut input = [0u8; 128];
+    let guid = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut i = 0usize;
+    while i < 24 { input[i] = key[i]; i += 1; }
+    while i < 60 { input[i] = guid[i - 24]; i += 1; }
+    input[60] = 128;
+    input[126] = 1;
+    input[127] = 224; // 480 bits
+    let mut h = [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32, 0xc3d2e1f0u32];
+    let mut offset = 0usize;
+    while offset < 128 {
+        let mut w = [0u32; 80];
+        i = 0;
+        while i < 64 {
+            w[i / 4] = (w[i / 4] << 8) | input[offset + i] as u32;
+            i += 1;
+        }
+        i = 16;
+        while i < 80 {
+            w[i] = rotate(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+            i += 1;
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        i = 0;
+        while i < 80 {
+            let (f, k) = if i < 20 { ((b & c) | ((!b) & d), 0x5a827999u32) }
+                else if i < 40 { (b ^ c ^ d, 0x6ed9eba1u32) }
+                else if i < 60 { ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32) }
+                else { (b ^ c ^ d, 0xca62c1d6u32) };
+            let next = add(add(rotate(a, 5), f), add(e, add(k, w[i])));
+            e = d;
+            d = c;
+            c = rotate(b, 30);
+            b = a;
+            a = next;
+            i += 1;
+        }
+        h[0] = add(h[0], a);
+        h[1] = add(h[1], b);
+        h[2] = add(h[2], c);
+        h[3] = add(h[3], d);
+        h[4] = add(h[4], e);
+        offset += 64;
+    }
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = [61u8; 28];
+    let mut bits = 0u32;
+    let mut count = 0usize;
+    let mut at = 0usize;
+    i = 0;
+    while i < 20 {
+        bits = (bits << 8) | ((h[i/4] >> (24 - 8 * (i%4))) & 255);
+        count += 8;
+        while count >= 6 {
+            count -= 6;
+            out[at] = alphabet[((bits >> count) & 63) as usize];
+            at += 1;
+        }
+        i += 1;
+    }
+    out[26] = alphabet[((bits << 2) & 63) as usize];
+    out
+}

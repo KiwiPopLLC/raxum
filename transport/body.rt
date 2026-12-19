@@ -1,0 +1,197 @@
+//! Pull-based HTTP request bodies. One unfinished body owns the read side.
+use super::Pending;
+use raxum::{Request, Status, Param};
+use raxum::http::BodyDecoder;
+pub use raxum::http::Bytes;
+use rokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub enum Error { Http(Status), Io(isize), Incomplete, Closed }
+
+#[derive(Drop)]
+pub struct Connection<I> { io: I, input: Pending, ready: bool }
+
+#[derive(Drop)]
+pub struct Body<'a, I> { connection: &'a mut Connection<I>, decoder: BodyDecoder, failed: bool }
+
+#[derive(Drop)]
+pub struct BodyDataStream<'a, I> { body: Body<'a, I> }
+
+impl<I: AsyncRead + AsyncWrite> Connection<I> {
+    pub fn new(io: I) -> Self {
+        Connection { io, input: Pending { bytes: [0u8; 1024], start: 0, end: 0 }, ready: true }
+    }
+
+    pub fn get_mut(&mut self) -> &mut I { &mut self.io }
+
+    async fn feed(&mut self, decoder: &mut BodyDecoder) -> Result<(), Error> {
+        if self.input.start == self.input.end {
+            // Keep both offsets unchanged during a pending read, so
+            // canceling next() cannot replay the preceding window.
+            let n = match self.io.read(&mut self.input.bytes).await {
+                Ok(0) => return Err(Error::Incomplete),
+                Ok(n) => n,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            self.input.start = 0;
+            self.input.end = n;
+        }
+        let input = &mut self.input;
+        match decoder.push_from(&input.bytes, input.start, input.end) {
+            Ok(i) => { input.start = i; Ok(()) },
+            Err(e) => Err(Error::Http(e)),
+        }
+    }
+
+    /// Return a bodyless request for routing and a separate live body.
+    /// Do not attempt to parse another request after incomplete framing.
+    pub async fn receive<'a>(&'a mut self, limit: usize) -> Result<(Request, Body<'a, I>), Error> {
+        if !self.ready { return Err(Error::Closed); }
+        self.ready = false;
+        let mut decoder = BodyDecoder::new(limit);
+        while !decoder.head_ready() {
+            if let Err(e) = self.feed(&mut decoder).await { return Err(e); }
+        }
+        if decoder.take_continue() {
+            if let Err(e) = self.io.write_all(b"HTTP/1.1 100 Continue\r\n\r\n", 25).await {
+                return Err(Error::Io(e));
+            }
+        }
+        let parts = match decoder.parts() { Ok(p) => p, Err(e) => return Err(Error::Http(e)) };
+        self.ready = parts.keep_alive() && decoder.is_end_stream();
+        Ok((parts, Body { connection: self, decoder, failed: false }))
+    }
+}
+
+impl<'a, I> Body<'a, I> {
+    pub fn into_data_stream(self) -> BodyDataStream<'a, I> { BodyDataStream { body: self } }
+    pub fn is_end_stream(&self) -> bool { self.decoder.is_end_stream() }
+}
+
+impl<'a, I: AsyncRead + AsyncWrite> BodyDataStream<'a, I> {
+    pub async fn next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        self.body.try_next().await
+    }
+
+    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        self.body.decoder.trailer(name)
+    }
+}
+
+pub trait TryStream {
+    fn try_next(&mut self) -> impl Future<Output = Result<core::Option<Bytes>, Error>> + Drop;
+}
+
+impl<'a, I: AsyncRead + AsyncWrite> TryStream for BodyDataStream<'a, I> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> { self.next().await }
+}
+
+impl<'a, I: AsyncRead + AsyncWrite> TryStream for Body<'a, I> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        let body = self;
+        if body.failed { return Err(Error::Closed); }
+        loop {
+            let chunk = body.decoder.data();
+            if body.is_end_stream() {
+                body.connection.ready = body.decoder.keep_alive();
+                return Ok(chunk);
+            }
+            if let Some(data) = chunk { return Ok(Some(data)); }
+            if let Err(e) = body.connection.feed(&mut body.decoder).await {
+                body.failed = true;
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Consume a body into caller storage with an additional collection limit.
+pub async fn to_bytes<S: TryStream + Drop, const N: usize>(
+    mut stream: S, limit: usize, out: &mut [u8; N],
+) -> Result<usize, Error> {
+    let mut used = 0usize;
+    loop {
+        let data = match stream.try_next().await {
+            Ok(Some(v)) => v, Ok(None) => return Ok(used), Err(e) => return Err(e),
+        };
+        if data.len > 1024 { return Err(Error::Io(-22)); }
+        if data.len > limit - used || data.len > N - used {
+            return Err(Error::Http(Status::PayloadTooLarge));
+        }
+        let mut i = 0usize;
+        while i < data.len { out[used + i] = data.bytes[i]; i += 1; }
+        used += data.len;
+    }
+}
+
+/// A pull source of fallible binary frames. Dropping the body drops the source.
+#[derive(Drop)]
+pub struct StreamBody<S> { stream: S, done: bool }
+
+impl Body<'static, ()> {
+    pub fn from_stream<S: TryStream + Drop>(stream: S) -> StreamBody<S> {
+        StreamBody { stream, done: false }
+    }
+}
+
+impl<'a, const N: usize> TryStream for rokio::sync::mpsc::Receiver<'a, Bytes, N> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        match self.recv().await {
+            Ok(data) => Ok(Some(data)),
+            Err(rokio::sync::mpsc::error::RecvError::Disconnected) => Ok(None),
+            Err(rokio::sync::mpsc::error::RecvError::Io(e)) => Err(Error::Io(e)),
+        }
+    }
+}
+
+impl TryStream for rokio::sync::mpsc::UnboundedReceiver<Bytes> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        match self.recv().await {
+            Ok(data) => Ok(Some(data)),
+            Err(rokio::sync::mpsc::error::RecvError::Disconnected) => Ok(None),
+            Err(rokio::sync::mpsc::error::RecvError::Io(e)) => Err(Error::Io(e)),
+        }
+    }
+}
+
+impl<S: TryStream + Drop> TryStream for StreamBody<S> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        if self.done { return Ok(None); }
+        match self.stream.try_next().await {
+            Ok(None) => { self.done = true; Ok(None) },
+            Ok(Some(data)) => if data.len > 1024 { Err(Error::Io(-22)) } else { Ok(Some(data)) },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<S: TryStream + Drop> StreamBody<S> {
+    pub fn into_data_stream(self) -> Self { self }
+    pub async fn next(&mut self) -> Result<core::Option<Bytes>, Error> { self.try_next().await }
+    pub fn is_end_stream(&self) -> bool { self.done }
+
+    /// Send a binary 200 response. The connection belongs to this response.
+    /// Drop it on failure without writing the final chunk.
+    pub async fn reply<I: AsyncWrite + Drop>(mut self, mut io: I, req: &Request) -> Result<(), Error> {
+        let chunked = !req.is_http_10();
+        let head = req.method() == raxum::http::Method::HEAD;
+        if let Err(e) = super::framing::start(&mut io, chunked, head).await { return Err(Error::Io(e)); }
+        let headers = b"Connection: close\r\n\r\n";
+        if let Err(e) = super::framing::send(&mut io, headers).await { return Err(Error::Io(e)); }
+        if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+        if !head {
+            loop {
+                let data = match self.next().await {
+                    Ok(Some(v)) => v, Ok(None) => break, Err(e) => return Err(e),
+                };
+                if let Err(e) = super::framing::data(&mut io, chunked, &data.bytes, data.len).await {
+                    return Err(Error::Io(e));
+                }
+            }
+            if let Err(e) = super::framing::end(&mut io, chunked).await { return Err(Error::Io(e)); }
+            if let Err(e) = io.flush().await { return Err(Error::Io(e)); }
+        }
+        match io.shutdown().await { Ok(()) => Ok(()), Err(e) => Err(Error::Io(e)) }
+    }
+}
