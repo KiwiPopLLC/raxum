@@ -152,14 +152,14 @@ use raxum_json::{Form, Query};
 #[derive(Serialize, Deserialize, Drop)]
 struct Page { page: u8, ok: bool, name: ravel::Text, extra: core::Option<u32> }
 
-fn form_case<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
+fn typed_form<T: Serialize + Deserialize + Drop, const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
     let mut req = Request::new();
     match req.push(wire, N) { Ok(true) => {}, _ => return false }
     let response = if query {
-        let parts: Result<Query<Page>, Status> = req.extract_parts();
+        let parts: Result<Query<T>, Status> = req.extract_parts();
         match parts { Ok(Query(v)) => Form(v).into_response(), Err(e) => e.into_response() }
     } else {
-        let body: Result<Form<Page>, Status> = req.extract();
+        let body: Result<Form<T>, Status> = req.extract();
         match body { Ok(form) => form.into_response(), Err(e) => e.into_response() }
     };
     if response.len < 12 || response.len < M { return false; }
@@ -174,7 +174,22 @@ fn form_case<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M],
     true
 }
 
+fn form_case<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
+    typed_form::<Page, N, M>(wire, expected, status, query)
+}
+fn strict<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
+    typed_form::<Checked, N, M>(wire, expected, status, query)
+}
 fn forms() -> u8 {
+    if !strict(b"GET /?id=7 HTTP/1.1\r\n\r\n", b"key=7", 200, true) { return 81; }
+    if !strict(b"GET /?id=7&x=1 HTTP/1.1\r\n\r\n", b"", 400, true) { return 82; }
+    if !strict(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\nid=7&x=1", b"", 422, false) { return 83; }
+    if !strict(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 4\r\n\r\nid=7", b"key=7", 200, false) { return 84; }
+    if !strict(b"GET /?id=7&key=7 HTTP/1.1\r\n\r\n", b"", 400, true) { return 85; }
+    let mut doc = Document::<12, 64>::new();
+    match Json::<Checked>::from_bytes(b"{\"id\":7,\"x\":1}", 14, &mut doc) {
+        Err(JsonRejection::JsonDataError(_)) => {}, _ => return 86,
+    }
     if !form_case(b"GET /?page=002&ok=true&name=a+b%26%3D HTTP/1.1\r\n\r\n",
         b"Content-Type: application/x-www-form-urlencoded\r\n\r\npage=2&ok=true&name=a+b%26%3D", 200, true) { return 71; }
     if !form_case(b"HEAD /?page=2&ok=on&name=abc&extra= HTTP/1.1\r\n\r\n",
@@ -215,4 +230,13 @@ fn untagged<const N: usize>(body: &[u8; N], expected: u16) -> bool {
         }
     }
     true
+}
+
+ravel::record! {
+    #[ravel(transparent)]
+    struct Identifier { value: u8 }
+}
+ravel::record! {
+    #[ravel(deny_unknown_fields)]
+    struct Checked { #[ravel(rename = "key", alias = "id")] id: Identifier }
 }

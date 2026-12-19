@@ -335,3 +335,9 @@ it on drop. Canceling an accept returns any reserved slot. A zero limit
 keeps accepts pending. The server's twelve-connection ceiling still
 applies. Listener errors propagate as signed OS errors. The caller
 retains the listener and owns cleanup for filesystem socket paths.
+
+For closed request schemas, place `#[ravel(deny_unknown_fields)]` above
+the struct inside `ravel::record!`. Unknown keys yield 400 for Query
+and 422 for JSON and POST Form. [Extractor tests](tests/json.rt) also
+show how a transparent ID wrapper accepts a scalar and how an alias
+is normalized to the canonical field name in a form response.
