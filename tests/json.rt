@@ -478,11 +478,13 @@ fn rejections() -> u8 {
     let e = match Json::<Input>::from_bytes(b"{}", 2, &mut doc) { Err(e) => e, _ => return 184 };
     let code = e.status().as_u16();
     let json = (code, Json(Problem { message: e.body_text() })).into_response();
-    if code != 422 || !tail(&json, b"Content-Type: application/json\r\n\r\n{\"message\":\"Failed to deserialize the JSON body into the target type: missing field\"}") {
+    if code != 422 || !tail(&json, b"Content-Type: application/json\r\n\r\n{\"message\":\"Failed to deserialize the JSON body into the target type: missing field at line 1 column 2\"}") {
         return 185;
     }
     // The original cause is still available after rendering.
     match e { JsonRejection::JsonDataError(e) => if !e.is_data() { return 186; }, _ => return 187 }
+    let nested = Json::<(Input, Input)>::from_bytes(b"[{\"id\":1},\n{\"id\":true}]", 23, &mut doc).into_response();
+    if !tail(&nested, b"\r\n\r\nFailed to deserialize the JSON body into the target type: [1].id: invalid type at line 2 column 10") { return 195; }
     let malformed = Json::<Input>::from_bytes(b"{", 1, &mut doc).into_response();
     if !tail(&malformed, b"\r\n\r\nFailed to parse the request body as JSON: EOF while parsing an object at line 1 column 1") { return 188; }
     let trailing = Json::<Input>::from_bytes(b"{\n  \"id\":7,\n}", 13, &mut doc).into_response();

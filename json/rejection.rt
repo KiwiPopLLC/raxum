@@ -1,4 +1,4 @@
-//! Rejection bodies contain bounded diagnostics, never request contents.
+//! Bounded diagnostics with short field paths. Never include scalar values.
 use super::JsonRejection;
 use raxum::{Response, Status, response::IntoResponse};
 use ravel_json::Kind;
@@ -10,7 +10,35 @@ impl RejectionText {
     pub fn as_bytes(&self) -> &[u8; 128] { &self.bytes }
     pub fn len(&self) -> usize { self.len }
 
-    // Only fixed ASCII messages and decimal offsets reach this buffer.
+    // Reserve room for the reason and both coordinates. Omit the entire
+    // path for longer keys, non-ASCII bytes or punctuation outside the
+    // ordinary field/index notation.
+    fn field_path(&mut self, path: &ravel::Path) {
+        if path.len() == 0 || path.len() > 18 { return; }
+        let mut i = 0usize;
+        while i < path.len() {
+            let b = path.as_bytes()[i];
+            if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57
+                || b == 46 || b == 95 || b == 91 || b == 93 || b == 45) { return; }
+            i += 1;
+        }
+        i = 0;
+        while i < path.len() { self.push(&[path.as_bytes()[i]]); i += 1; }
+        self.push(b": ");
+    }
+
+    fn position(&mut self, e: &ravel_json::Error) {
+        if e.line() != 0 {
+            self.push(b" at line ");
+            self.decimal(e.line());
+            self.push(b" column ");
+            self.decimal(e.column());
+        } else {
+            self.push(b" at byte ");
+            self.decimal(e.offset);
+        }
+    }
+
     fn push<const N: usize>(&mut self, bytes: &[u8; N]) {
         let mut i = 0usize;
         while i < N && self.len < 128 {
@@ -49,6 +77,7 @@ impl JsonRejection {
             JsonRejection::Capacity(_) => out.push(b"JSON document capacity exceeded"),
             JsonRejection::JsonDataError(e) => {
                 out.push(b"Failed to deserialize the JSON body into the target type: ");
+                out.field_path(e.path());
                 match &e.kind {
                     Kind::Schema(ravel::Error::MissingKey) | Kind::Schema(ravel::Error::Missing(_)) =>
                         out.push(b"missing field"),
@@ -61,6 +90,7 @@ impl JsonRejection {
                     Kind::Schema(ravel::Error::Capacity) => out.push(b"value exceeds capacity"),
                     _ => out.push(b"invalid type"),
                 }
+                out.position(e);
             }
             JsonRejection::JsonSyntaxError(e) => {
                 out.push(b"Failed to parse the request body as JSON: ");
@@ -70,15 +100,7 @@ impl JsonRejection {
                     out.push(&[message.bytes[i]]);
                     i += 1;
                 }
-                if e.line() != 0 {
-                    out.push(b" at line ");
-                    out.decimal(e.line());
-                    out.push(b" column ");
-                    out.decimal(e.column());
-                } else {
-                    out.push(b" at byte ");
-                    out.decimal(e.offset);
-                }
+                out.position(e);
             }
         }
         out

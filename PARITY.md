@@ -40,7 +40,8 @@ See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.
   duplicate keys, versions and upgrade headers. Axum accepts arbitrary
   key bytes. Framing failures terminate the stream without a close reply.
 * JSON syntax rejections include a diagnostic, line and byte column.
-  Field paths are omitted and schema errors use shorter messages. Typed form and
+  Schema errors use shorter messages and include only short ASCII
+  paths. Typed form and
   query extraction are limited to the documented flat data shapes.
 
 ## Reproducing the checks
