@@ -173,7 +173,15 @@ Encoding or response overflow yields 500.
 
 Use trusted loopback input only. The HTTP/1.0 and HTTP/1.1 parser handles
 origin-form requests. It permits missing Host for local
-fixtures and rejects duplicate Host, duplicate Content-Length and Expect.
+fixtures and rejects duplicate Host and duplicate Content-Length.
+The Rokio server uses HTTP/1.0 status lines for complete HTTP/1.0 requests.
+For HTTP/1.1 with `Expect: 100-continue` and a nonzero Content-Length or
+chunked transfer coding it sends one interim reply per validated head,
+including when the body arrives in the same read. Unknown expectations
+are ignored. The adapter reads the entire body before routing, so it
+may send an interim reply even when a handler will ignore the body.
+Standalone parsers can call `Request::take_continue()` after each successful
+push to consume the signal.
 HTTP/1.1 accepts a single chunked transfer coding without Content-Length.
 Chunks may span reads. Only decoded body bytes are stored. Size lines
 accept 1 to 16 hexadecimal digits. Extensions after a semicolon are

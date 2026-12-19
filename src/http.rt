@@ -31,6 +31,7 @@ enum Chunk {
 #[derive(Drop)]
 pub struct Request {
     persistent: bool,
+    send_continue: bool,
     chunked: bool,
     chunk: Chunk,
     extensions: usize,
@@ -74,7 +75,7 @@ struct Header { colon: usize, start: usize, end: usize, next: usize }
 impl Request {
     pub fn new() -> Request {
         Request {
-            persistent: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
+            persistent: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, method: Method::OTHER, complete: false, failed: false,
         }
@@ -89,6 +90,17 @@ impl Request {
     }
 
     pub fn is_complete(&self) -> bool { self.complete && !self.failed }
+    /// Consume the optional interim reply once per validated request head.
+    pub fn take_continue(&mut self) -> bool {
+        if self.failed || self.head == 0 || !self.send_continue { return false; }
+        self.send_continue = false;
+        self.chunked || self.body_len > 0
+    }
+
+    pub fn is_http_10(&self) -> bool {
+        self.is_complete() && self.matches(self.uri_end, b" HTTP/1.0\r\n")
+    }
+
     pub fn keep_alive(&self) -> bool { self.is_complete() && self.persistent }
 
     /// Feed chunk[start..n] and return the first byte not used by this request.
@@ -230,7 +242,8 @@ impl Request {
                     j += 1;
                 }
             } else if same(&self.bytes, i, h.colon, b"Expect") {
-                return Err(Status::ExpectationFailed);
+                self.send_continue = self.matches(self.uri_end, b" HTTP/1.1\r\n")
+                    && same(&self.bytes, h.start, h.end, b"100-continue");
             } else if same(&self.bytes, i, h.colon, b"Host") {
                 if host || h.start == h.end { return Err(Status::BadRequest); }
                 host = true;

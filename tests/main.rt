@@ -9,7 +9,26 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
     req
 }
 
+fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
+    let mut req = raxum::Request::new();
+    let mut i = 0usize;
+    while i < N {
+        if req.take_continue() { return false; }
+        if let Err(_) = req.push_from(bytes, i, i + 1) { return false; }
+        i += 1;
+    }
+    req.take_continue() == expected && !req.take_continue()
+}
+
 fn main() -> u8 {
+    if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", true) { return 211; }
+    if !interim(b"POST / HTTP/1.1\r\nExpect: other\r\nContent-Length: 1\r\n\r\n", false) { return 212; }
+    if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n", false) { return 213; }
+    if !interim(b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", false) { return 214; }
+    let mut req = raxum::Request::new();
+    let bad = b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 4097\r\n\r\n";
+    match req.push(bad, 63) { Err(raxum::Status::PayloadTooLarge) => {}, _ => return 215 }
+    if req.take_continue() { return 216; }
     let persistent = persistence();
     if persistent != 0 { return persistent; }
     let root_rc = roots();

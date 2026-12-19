@@ -35,6 +35,11 @@ async fn read_next(stream: &mut TcpStream, input: &mut Pending) -> Result<Reques
         input.start = match req.push_from(&input.bytes, input.start, input.end) {
             Ok(i) => i, Err(e) => return Err(e),
         };
+        if req.take_continue() {
+            if let Err(_) = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n", 25).await {
+                return Err(Status::BadRequest);
+            }
+        }
         if req.is_complete() { return Ok(req); }
     }
 }
@@ -58,8 +63,10 @@ async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>,
         }
         count += 1;
         let mut again = false;
-        let response = match timeout(10000, read_next(&mut stream, &mut input)).await {
+        let mut legacy = false;
+        let mut response = match timeout(10000, read_next(&mut stream, &mut input)).await {
             Ok(Ok(request)) => {
+                legacy = request.is_http_10();
                 let method = request.method();
                 let persistent = request.keep_alive() && count < 100;
                 match timeout(10000, service.call(request)).await {
@@ -73,6 +80,7 @@ async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>,
             Ok(Err(status)) => Response::error(status),
             Err(_) => Response::builder().status(408).body(b"", 0),
         };
+        if legacy { response.use_http_10(); }
         match timeout(10000, reply(&mut stream, &response)).await {
             Ok(Ok(())) => {}, _ => return,
         }

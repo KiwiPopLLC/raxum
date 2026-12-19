@@ -31,7 +31,13 @@ async fn exchange<const N: usize, const M: usize>(
         while i < n { received[len + i] = scratch[i]; i += 1; }
         len += n;
     }
-    if len < 12 || !contains(&received, len, b"HTTP/1.1 ") { return false; }
+    if len < 12 || !contains(&received, 7, b"HTTP/1.") { return false; }
+    let mut parsed = raxum::Request::new();
+    let minor = match parsed.push(request, N) {
+        Ok(true) => if parsed.is_http_10() { b'0' } else { b'1' },
+        _ => b'1',
+    };
+    if received[7] != minor || received[8] != b' ' { return false; }
     let status = (received[9] as u16 - 48) * 100 + (received[10] as u16 - 48) * 10
         + (received[11] as u16 - 48);
     if status != expected || !contains(&received, len, snippet) { return false; }
@@ -70,7 +76,7 @@ async fn checks(port: u16) -> u8 {
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nHost: twice\r\n\r\n", 400, b"Connection: close").await { return 25; }
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nx : value\r\n\r\n", 400, b"Connection: close").await { return 26; }
     if !exchange(port, b"POST /body HTTP/1.1\r\nHost: localhost\r\nfold: start\r\n rest\r\n\r\n", 400, b"Connection: close").await { return 27; }
-    if !exchange(port, b"POST /body HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", 417, b"Connection: close").await { return 28; }
+    if !exchange(port, b"POST /body HTTP/1.0\r\nExpect: 100-continue\r\n\r\n", 201, b"HTTP/1.0 201").await { return 28; }
     if !exchange(port, b"POST /body HTTP/1.0\r\nContent-Length: 4097\r\n\r\n", 413, b"Connection: close").await { return 29; }
     if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 415, b"Connection: close").await { return 30; }
     if !exchange(port, b"POST /hello HTTP/1.0\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 12\r\n\r\nname=A%26B+C", 200, b"{\"message\":\"Hello, A&B C!\"}").await { return 31; }

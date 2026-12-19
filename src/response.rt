@@ -13,6 +13,11 @@ impl IntoResponse for Status { fn into_response(self) -> Response { Response::er
 pub struct Builder { out: Response, valid: bool, status: u16 }
 
 impl Response {
+    /// Adapt only a framed HTTP/1.1 status line. HTTP/1.0 replies always close.
+    pub fn use_http_10(&mut self) {
+        if self.len >= 9 && same(&self.bytes, 0, 9, b"HTTP/1.1 ") { self.bytes[7] = b'0'; }
+    }
+
     fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
 
     fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {

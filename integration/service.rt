@@ -177,10 +177,16 @@ async fn expect<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool 
 
 async fn pipeline(address: SocketAddr) -> u8 {
     let mut stream = match TcpStream::connect(address).await { Ok(s) => s, Err(_) => return 30 };
+    // The client waits for permission before sending a body.
+    if !write(&mut stream, b"POST / HTTP/1.1\r\nExpect: 100-Con").await { return 51; }
+    if !write(&mut stream, b"tinue\r\nContent-Length: 3\r\n\r\n").await { return 52; }
+    if !expect(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n").await { return 53; }
+    if !write(&mut stream, b"abc").await { return 54; }
+    if !expect(&mut stream, b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguard").await { return 55; }
     // One read may contain a full chunked request and both following heads.
-    let batch = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nHEAD / HTTP/1.1\r\nX-Mode: open\r\n\r\nGET / HTTP/1.1\r\nConnection: keep-alive, ClOsE\r\n\r\n";
+    let batch = b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nHEAD / HTTP/1.1\r\nX-Mode: open\r\n\r\nGET / HTTP/1.1\r\nConnection: keep-alive, ClOsE\r\n\r\n";
     if !write(&mut stream, batch).await { return 31; }
-    let expected = b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguardHTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 5\r\n\r\nguard";
+    let expected = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguardHTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 5\r\n\r\nguard";
     if !expect(&mut stream, expected).await { return 32; }
     let mut byte = [0u8; 1];
     match stream.read(&mut byte).await { Ok(0) => 0, _ => 33 }
