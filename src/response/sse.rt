@@ -1,0 +1,159 @@
+//! Server-sent event framing and finite HTTP responses.
+use super::{IntoResponse, Response};
+use crate::Status;
+
+#[derive(Copy, Drop)]
+pub enum EventError { Duplicate, InvalidField, Capacity }
+
+#[derive(Copy, Drop)]
+pub struct Event {
+    bytes: [u8; 1024],
+    len: usize,
+    flags: u8,
+    raw: bool,
+    error: State,
+}
+
+#[derive(Copy, Drop)]
+enum State { Valid, Failed(EventError) }
+
+impl Event {
+    pub fn default() -> Self {
+        Event { bytes: [0u8; 1024], len: 0, flags: 0, raw: false, error: State::Valid }
+    }
+
+    fn fail(&mut self, error: EventError) {
+        if let State::Valid = self.error { self.error = State::Failed(error); }
+    }
+
+    fn byte(&mut self, b: u8) {
+        if self.len == 1024 { self.fail(EventError::Capacity); return; }
+        self.bytes[self.len] = b;
+        self.len += 1;
+    }
+
+    fn text(&mut self, value: &str) {
+        let mut i = 0usize;
+        while i < value.len() { self.byte(value.as_bytes()[i]); i += 1; }
+    }
+
+    pub fn raw<const N: usize>(value: &[u8; N]) -> Self {
+        let mut out = Event::default();
+        out.raw = true;
+        let mut i = 0usize;
+        while i < N { out.byte(value[i]); i += 1; }
+        out
+    }
+
+    fn begin(&mut self, flag: u8, prefix: &str) {
+        if self.flags & flag != 0 { self.fail(EventError::Duplicate); }
+        self.raw = false;
+        self.flags |= flag;
+        self.text(prefix);
+    }
+
+    fn field(mut self, flag: u8, prefix: &str, value: &str) -> Self {
+        self.begin(flag, prefix);
+        let mut i = 0usize;
+        while i < value.len() {
+            let b = value.as_bytes()[i];
+            if b == 10 || b == 13 || (flag == 1 && b == 0) { self.fail(EventError::InvalidField); }
+            self.byte(b);
+            i += 1;
+        }
+        self.byte(10);
+        self
+    }
+
+    pub fn comment(self, value: &str) -> Self { self.field(0, ": ", value) }
+    pub fn id(self, value: &str) -> Self { self.field(1, "id: ", value) }
+    pub fn event(self, value: &str) -> Self { self.field(2, "event: ", value) }
+
+    pub fn retry(mut self, mut millis: u64) -> Self {
+        self.begin(4, "retry: ");
+        let mut digits = [0u8; 20];
+        let mut i = 20usize;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (millis % 10) as u8;
+            millis /= 10;
+            if millis == 0 { break; }
+        }
+        while i < 20 { self.byte(digits[i]); i += 1; }
+        self.byte(10);
+        self
+    }
+
+    pub fn into_data_writer(self) -> EventDataWriter {
+        EventDataWriter { event: self, written: false, cr: false }
+    }
+
+    pub fn data(self, text: &str) -> Self {
+        let mut out = self.into_data_writer();
+        out.write_str(text);
+        out.into_event()
+    }
+
+    pub fn finalize(mut self) -> Result<([u8; 1024], usize), EventError> {
+        if !self.raw { self.byte(10); }
+        match self.error {
+            State::Failed(e) => Err(e),
+            State::Valid => Ok((self.bytes, self.len)),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct EventDataWriter { event: Event, written: bool, cr: bool }
+
+impl EventDataWriter {
+    fn write_byte(&mut self, b: u8) {
+        if !self.written { self.event.begin(8, "data: "); self.written = true; }
+        // A CRLF pair may straddle two writes. Preserve both bytes and
+        // emit one prefix, including for the empty line after a final CR.
+        if self.cr && b != 10 { self.event.text("data: "); }
+        self.cr = b == 13;
+        self.event.byte(b);
+        if b == 10 { self.event.text("data: "); }
+    }
+
+    pub fn write_str(&mut self, value: &str) {
+        let mut i = 0usize;
+        while i < value.len() { self.write_byte(value.as_bytes()[i]); i += 1; }
+    }
+
+    pub fn write<const N: usize>(&mut self, value: &[u8; N], len: usize) {
+        if len > N { self.event.fail(EventError::Capacity); return; }
+        let mut i = 0usize;
+        while i < len { self.write_byte(value[i]); i += 1; }
+    }
+
+    pub fn into_event(mut self) -> Event {
+        if self.cr { self.event.text("data: "); }
+        if self.written { self.event.byte(10); }
+        self.event
+    }
+}
+
+#[derive(Drop)]
+pub struct Sse<const N: usize> { events: [Event; N] }
+
+impl<const N: usize> Sse<N> {
+    pub fn new(events: [Event; N]) -> Self { Sse { events } }
+}
+
+impl<const N: usize> IntoResponse for Sse<N> {
+    fn into_response(self) -> Response {
+        let mut body = Response::empty();
+        let mut i = 0usize;
+        while i < N {
+            match self.events[i].finalize() {
+                Ok((bytes, n)) => if !body.append(&bytes, n) { return Response::error(Status::Internal); },
+                Err(_) => return Response::error(Status::Internal),
+            }
+            i += 1;
+        }
+        Response::builder().header(b"Content-Type", b"text/event-stream")
+            .header(b"Cache-Control", b"no-cache").body(&body.bytes, body.len)
+    }
+}

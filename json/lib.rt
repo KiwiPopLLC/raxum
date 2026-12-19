@@ -109,3 +109,18 @@ impl<'a, T: Deserialize> raxum::extract::OptionalFromRequest<'a> for Json<T> {
 
 mod urlencoded;
 pub use urlencoded::{Form, Path, Query};
+
+/// Encode an event without adding a codec dependency to the core router.
+pub trait JsonData {
+    fn json_data<T: Serialize + Drop>(self, value: T) -> Result<raxum::response::sse::Event, Error>;
+}
+
+impl JsonData for raxum::response::sse::Event {
+    fn json_data<T: Serialize + Drop>(self, value: T) -> Result<Self, Error> {
+        let mut bytes = [0u8; 1024];
+        let len = match ravel_json::to_writer(&value, &mut bytes) { Ok(n) => n, Err(e) => return Err(e) };
+        let mut writer = self.into_data_writer();
+        writer.write(&bytes, len);
+        Ok(writer.into_event())
+    }
+}

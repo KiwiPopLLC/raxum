@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let rc = json_event(); if rc != 0 { return rc; }
     let code = paging(); if code != 0 { return code; }
     let code = commands(); if code != 0 { return code; }
     let rc = paths(); if rc != 0 { return rc; }
@@ -354,5 +355,18 @@ fn paging() -> u8 {
         if r.bytes[r.len - 53 + i] != expected[i] { return 139; }
         i += 1;
     }
+    0
+}
+
+fn json_event() -> u8 {
+    use raxum_json::JsonData;
+    let event = match raxum::response::sse::Event::default().json_data((0.000001f32, 10000000000000.0f32)) {
+        Ok(e) => e, _ => return 171,
+    };
+    let (buf, len) = match event.finalize() { Ok(pair) => pair, _ => return 172 };
+    let expected = b"data: [0.000001,1e+13]\n\n";
+    if len != 24 { return 173; }
+    let mut i = 0usize;
+    while i < len { if buf[i] != expected[i] { return 174; } i += 1; }
     0
 }

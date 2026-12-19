@@ -372,3 +372,19 @@ The [nested JSON command tests](tests/json.rt) exercise two internal
 tags in one object. Syntax errors return 400, an unexpected field in a
 strict payload returns 422 and an unsupported scalar payload during
 response serialization returns 500.
+
+### Server-sent events
+
+Use `response::sse::Event::default().id("1").event("tick").data("ok")`.
+`retry` takes milliseconds. `into_data_writer` preserves CR, LF and CRLF
+across writes. Byte writes expect UTF-8 from the caller. Import
+`raxum_json::JsonData` for compact JSON through `json_data`.
+`Event::raw` copies complete frames verbatim, including any terminator.
+`finalize()` returns bytes and length or an error for duplicate fields,
+invalid field separators, NUL in an ID or more than 1024 framed bytes.
+
+`response::Sse::new([event, ...]).into_response()` sends a finite batch
+with the event-stream content type and no-cache header. The entire HTTP
+response must fit 2048 bytes. Invalid frames or overflow produce HTTP 500.
+Each event occupies a fixed buffer, so keep arrays small. Long-lived
+streaming and periodic keep-alives are not implemented.

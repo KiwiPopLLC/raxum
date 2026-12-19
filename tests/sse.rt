@@ -1,0 +1,47 @@
+use raxum::response::{IntoResponse, Sse};
+use raxum::response::sse::{Event, EventError};
+
+fn exact<const N: usize>(event: Event, expected: &[u8; N]) -> bool {
+    let (bytes, len) = match event.finalize() { Ok(pair) => pair, _ => return false };
+    if len != N { return false; }
+    let mut i = 0usize;
+    while i < N { if bytes[i] != expected[i] { return false; } i += 1; }
+    true
+}
+
+pub fn run() -> u8 {
+    let base = Event::default().comment("hi").id("42").event("update").retry(1002);
+    let expected = b": hi\nid: 42\nevent: update\nretry: 1002\ndata: first\r\ndata: second\rdata: third\ndata: \n\n";
+    if !exact(base.data("first\r\nsecond\rthird\n"), expected) { return 201; }
+    let mut writer = base.into_data_writer();
+    writer.write_str("first\r");
+    writer.write_str("");
+    writer.write_str("\nsecond\r");
+    writer.write_str("third\n");
+    if !exact(writer.into_event(), expected) { return 202; }
+    if !exact(Event::default().data(""), b"\n") { return 203; }
+    if !exact(Event::raw(b"end"), b"end") { return 204; }
+    if !exact(Event::raw(b"ok\n\n").comment("x"), b"ok\n\n: x\n\n") { return 205; }
+    if !exact(Event::default().data("a\r"), b"data: a\rdata: \n\n") { return 206; }
+    match base.id("other").finalize() { Err(EventError::Duplicate) => {}, _ => return 207 }
+    match Event::default().id("a\0b").finalize() { Err(EventError::InvalidField) => {}, _ => return 208 }
+    match base.comment("x\ny").finalize() { Err(EventError::InvalidField) => {}, _ => return 209 }
+    let dup = Event::default().data("1").data("2");
+    match dup.finalize() { Err(EventError::Duplicate) => {}, _ => return 210 }
+    let full = Event::raw(&[b'a'; 1024]);
+    match full.finalize() { Ok((_, 1024)) => {}, _ => return 211 }
+    match full.comment("x").finalize() { Err(EventError::Capacity) => {}, _ => return 212 }
+    let error = Sse::new([full, full]).into_response();
+    if error.bytes[9] != b'5' { return 213; }
+    let out = Sse::new([Event::default().data("hi"), Event::default().id("2").data("ok")]).into_response();
+    let tail = b"Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\ndata: hi\n\nid: 2\ndata: ok\n\n";
+    if !ends(&out.bytes, out.len, tail) { return 214; }
+    0
+}
+
+fn ends<const N: usize>(bytes: &[u8; 2048], len: usize, tail: &[u8; N]) -> bool {
+    if len < N { return false; }
+    let mut i = 0usize;
+    while i < N { if bytes[len - N + i] != tail[i] { return false; } i += 1; }
+    true
+}

@@ -1,3 +1,4 @@
+mod sse;
 use raxum::extract::{RawQuery, RawForm, OriginalUri};
 use raxum::response::{IntoResponse, Html};
 use raxum::{Request, Status, Router, Response};
@@ -21,6 +22,7 @@ fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
 }
 
 fn main() -> u8 {
+    let events = sse::run(); if events != 0 { return events; }
     let rc = appended(); if rc != 0 { return rc; }
     let tuple_rc = tuples();
     if tuple_rc != 0 { return tuple_rc; }
