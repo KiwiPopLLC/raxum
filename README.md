@@ -219,9 +219,14 @@ graceful stop, await `raxum_rokio::serve_with_graceful_shutdown(listener,
 service, signal)`. A signal future returning `()` stops accepts and waits
 for accepted requests to finish. Idle keep-alive connections wake on
 shutdown. Queued requests after the active request are discarded. The caller retains the listener. The
-signal can wait on up to three additional file descriptors with this
-driver. The [service test](integration/service.rt) exercises the shutdown
+shutdown future shares the 16-descriptor wait limit with the accept loop. The [service test](integration/service.rt) exercises the shutdown
 sequence, guard rejection, response mapping and typed state.
+
+Build [crates-shutdown](crates-shutdown) like the hello example. The
+[server](examples/shutdown/main.rt) prints its loopback port. Request
+`GET /slow`, then send SIGTERM or Ctrl+C after it prints `started`.
+The server prints `stopping` and finishes the response with `finished`.
+`GET /health` responds immediately with `ok`.
 
 ## Requests and responses
 

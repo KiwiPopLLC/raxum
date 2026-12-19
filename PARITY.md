@@ -2,6 +2,14 @@
 
 [Reference source](https://github.com/tokio-rs/axum/tree/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src) · [Upstream tests](https://github.com/tokio-rs/axum/tree/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/routing/tests) · [Build and test](README.md#build-and-test)
 
+## Signal-driven shutdown
+
+Compared the [shutdown example](examples/shutdown/main.rt) with Axum's
+`with_graceful_shutdown` using SIGINT and SIGTERM with 0, 1, 4 and 8
+active requests each. Both completed 26 responses and closed eight idle
+clients across eight server lifetimes. The example uses Rokio's Linux
+signal driver and drains HTTP/1 connections.
+
 ## HTTP workflows
 
 | Workflow | Raxum checks |
