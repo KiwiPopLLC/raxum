@@ -473,7 +473,8 @@ events per GET, pausing after three to demonstrate keep-alive comments.
 The example handles one connection at a time with a ten-second deadline.
 
 The optional [notification test](integration/notifications.rt) also
-needs a sibling `rokio-postgres` checkout. Build with
+needs a sibling `rokio-postgres` checkout. The manifest gives that crate
+direct access to Rokio’s bootstrap `os` bindings for host selection. Build with
 [crates-notifications](crates-notifications) and pass the port of a
 disposable trusted loopback cluster on stdin. Empty input skips live
 I/O. Two clients exchange three notifications. The listener borrows a
