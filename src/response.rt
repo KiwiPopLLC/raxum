@@ -300,24 +300,58 @@ impl<A: IntoResponseParts + Drop, R: IntoResponse + Drop> IntoResponse for (A, R
     fn into_response(self) -> Response { self.0.into_response_parts(self.1.into_response()) }
 }
 
-impl<A: IntoResponseParts + Drop, R: IntoResponse + Drop> IntoResponse for (u16, A, R) {
-    fn into_response(self) -> Response {
-        self.0.into_response_parts(self.1.into_response_parts(self.2.into_response()))
+// Convert the body once, then apply parts in declaration order. In
+// particular, replacing and appending headers are not commutative.
+macro_rules! response_tuple {
+    ($($ty:ident $binding:ident),+) => {
+        impl<$($ty: IntoResponseParts + Drop,)+ R: IntoResponse + Drop> IntoResponse for ($($ty,)+ R) {
+            fn into_response(self) -> Response {
+                let ($($binding,)+ body) = self;
+                let mut response = body.into_response();
+                $(response = $binding.into_response_parts(response);)+
+                response
+            }
+        }
+    };
+}
+response_tuple!(A a, B b);
+response_tuple!(A a, B b, C c);
+response_tuple!(A a, B b, C c, D d);
+response_tuple!(A a, B b, C c, D d, E e);
+response_tuple!(A a, B b, C c, D d, E e, F f);
+response_tuple!(A a, B b, C c, D d, E e, F f, G g);
+response_tuple!(A a, B b, C c, D d, E e, F f, G g, H h);
+
+#[derive(Drop)]
+pub struct AppendHeaders<I>(pub I);
+
+type Headers<'a, const K: usize, const V: usize, const N: usize> = [(&'a [u8; K], &'a [u8; V]); N];
+
+fn headers<'a, const K: usize, const V: usize, const N: usize>(
+    values: Headers<'a, K, V, N>, mut response: Response, append: bool,
+) -> Response {
+    let mut i = 0usize;
+    while i < N {
+        let (name, value) = values[i];
+        let header = Response::builder().header(name, value);
+        if !header.valid { return Response::error(Status::Internal); }
+        response = response.apply_header(name, &header.out, append);
+        i += 1;
     }
+    response
 }
 
-impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for [(&'a [u8; K], &'a [u8; V]); N] {
-    fn into_response_parts(self, mut response: Response) -> Response {
-        let mut i = 0usize;
-        while i < N {
-            let (name, value) = self[i];
-            let header = Response::builder().header(name, value);
-            if !header.valid { return Response::error(Status::Internal); }
-            response = response.replace_header(name, &header.out);
-            i += 1;
-        }
-        response
-    }
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for Headers<'a, K, V, N> {
+    fn into_response_parts(self, response: Response) -> Response { headers(self, response, false) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponse for Headers<'a, K, V, N> {
+    fn into_response(self) -> Response { self.into_response_parts(().into_response()) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for AppendHeaders<Headers<'a, K, V, N>> {
+    fn into_response_parts(self, response: Response) -> Response { headers(self.0, response, true) }
+}
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponse for AppendHeaders<Headers<'a, K, V, N>> {
+    fn into_response(self) -> Response { self.into_response_parts(().into_response()) }
 }
 
 impl Response {
@@ -337,7 +371,7 @@ impl Response {
         true
     }
 
-    fn replace_header<const N: usize>(self, name: &[u8; N], header: &Response) -> Response {
+    fn apply_header<const N: usize>(self, name: &[u8; N], header: &Response, append: bool) -> Response {
         let mut out = Response::empty();
         let mut at = self.line_end(0) + 2;
         if !out.append_range(&self, 0, at) { return Response::error(Status::Internal); }
@@ -352,7 +386,7 @@ impl Response {
             }
             let mut colon = at;
             while colon < end && self.bytes[colon] != 58 { colon += 1; }
-            if !same(&self.bytes, at, colon, name) && !out.append_range(&self, at, end + 2) {
+            if (append || !same(&self.bytes, at, colon, name)) && !out.append_range(&self, at, end + 2) {
                 return Response::error(Status::Internal);
             }
             at = end + 2;

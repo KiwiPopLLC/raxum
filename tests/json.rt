@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let code = paging(); if code != 0 { return code; }
     let code = commands(); if code != 0 { return code; }
     let rc = paths(); if rc != 0 { return rc; }
     if !untagged(b"7", 200) || !untagged(b"{\"id\":7}", 200) { return 79; }
@@ -326,5 +327,32 @@ fn commands() -> u8 {
     if !command(b"{", b"", 400) { return 133; }
     let failure = Json(Command::Bad(7)).into_response();
     if failure.bytes[9] != 53 || failure.bytes[10] != 48 || failure.bytes[11] != 48 { return 134; }
+    0
+}
+
+ravel::record! {
+    #[ravel(rename_all = "camelCase", deny_unknown_fields)]
+    struct Paging {
+        #[ravel(alias = "n")]
+        page_size: u8,
+        #[ravel(default = false)]
+        show_all: bool,
+    }
+}
+fn paging() -> u8 {
+    let mut req = Request::new();
+    let wire = b"GET /?n=7&showAll=true HTTP/1.1\r\n\r\n";
+    match req.push(wire, 35) { Ok(true) => {}, _ => return 135 }
+    let page: Result<Query<Paging>, Status> = req.extract_parts();
+    let Query(data) = match page { Ok(q) => q, _ => return 136 };
+    if data.page_size != 7 || !data.show_all { return 137; }
+    let r = (200u16, [(b"X-Page", b"7")], raxum::response::AppendHeaders([(b"X-Page", b"8")]), Json(data)).into_response();
+    let expected = b"X-Page: 7\r\nX-Page: 8\r\n\r\n{\"pageSize\":7,\"showAll\":true}";
+    if r.len < 53 { return 138; }
+    let mut i = 0usize;
+    while i < 53 {
+        if r.bytes[r.len - 53 + i] != expected[i] { return 139; }
+        i += 1;
+    }
     0
 }

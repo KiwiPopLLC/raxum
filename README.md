@@ -283,10 +283,13 @@ wrapper or another convertible value. The [hello example](examples/hello/main.rt
 uses this form for POST requests. A bare status code creates an empty body.
 
 `IntoResponseParts` accepts a status, an array of borrowed header pairs,
-an optional part or unit. A tuple accepts one part before its body or a
-status followed by one part and the body. Nest tuples for additional
-parts. Pairs in one array must have matching byte-array lengths. Header
-names replace previous values case-insensitively. The framing headers
+an optional part, unit or `AppendHeaders`. A tuple accepts up to eight
+parts before its body. They apply from left to right. Pairs in one array
+must have matching byte-array lengths. Header names replace previous
+values case-insensitively. Use
+`AppendHeaders([(b"Set-Cookie", b"a=1"), (b"Set-Cookie", b"b=2")])`
+to preserve both values. Header arrays and `AppendHeaders` can also be
+standalone responses with an empty body. The framing headers
 Content-Length, Transfer-Encoding and Connection stay under builder control.
 
 The wire representation has no Axum response extensions. To keep conversion
