@@ -9,6 +9,8 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
 }
 
 fn main() -> u8 {
+    let persistent = persistence();
+    if persistent != 0 { return persistent; }
     let root_rc = roots();
     if root_rc != 0 { return root_rc; }
     let nested = nesting();
@@ -213,5 +215,29 @@ fn roots() -> u8 {
     if dispatch(&scoped, b"GET /a HTTP/1.1\r\n\r\n") != 0 { return 185; }
     if dispatch(&scoped, b"GET /a/ HTTP/1.1\r\n\r\n") != 12 { return 186; }
     if dispatch(&scoped, b"GET /a/x HTTP/1.1\r\n\r\n") != 12 { return 187; }
+    0
+}
+
+fn persistence() -> u8 {
+    let data = b"GET / HTTP/1.1\r\n\r\nGET / HTTP/1.0\r\n\r\n";
+    let mut first = Request::new();
+    match first.push_from(data, 0, 36) { Ok(18) => {}, _ => return 188 }
+    if !first.keep_alive() { return 189; }
+    let mut next = Request::new();
+    match next.push_from(data, 18, 36) { Ok(36) => {}, _ => return 190 }
+    if !next.is_complete() || next.keep_alive() { return 191; }
+    if let Ok(_) = next.push_from(data, 21, 20) { return 192; }
+    if next.is_complete() { return 193; }
+    let close = request(b"GET / HTTP/1.1\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n");
+    if !close.is_complete() || close.keep_alive() { return 194; }
+    let upgrade = request(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\n\r\n");
+    if upgrade.keep_alive() { return 195; }
+    let mut err = Response::error(Status::NotFound);
+    if !err.enable_keep_alive(first.method()) { return 196; }
+    let mut malformed = Response::text(b"test", 4);
+    malformed.len -= 1;
+    if malformed.enable_keep_alive(first.method()) { return 197; }
+    let mut empty = Response::builder().status(204).body(b"", 0);
+    if !empty.enable_keep_alive(first.method()) { return 198; }
     0
 }

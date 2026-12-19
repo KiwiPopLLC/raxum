@@ -92,11 +92,17 @@ applying response maps. Validation returns `-28` for too many layers and
 
 `raxum_rokio::serve` spawns up to twelve connections in a Rokio
 `JoinSet`. When all slots are busy, the accept loop waits for a completion.
-The receive, handler and write phases each have a ten-second timeout.
+HTTP/1.1 connections serve up to 100 requests in order. The adapter retains
+pipelined bytes across requests, including bytes after a chunked body.
+A Connection header containing close or upgrade, CONNECT, HTTP/1.0,
+a framing error or a timeout ends reuse. Idle waits between requests
+last at most ten seconds. The receive, handler and write phases each
+have a separate ten-second timeout.
 Dropping the server requests cancellation of outstanding jobs. For a
 graceful stop, await `raxum_rokio::serve_with_graceful_shutdown(listener,
 service, signal)`. A signal future returning `()` stops accepts and waits
-for accepted requests to finish. The caller retains the listener. The
+for accepted requests to finish. Idle keep-alive connections wake on
+shutdown. Queued requests after the active request are discarded. The caller retains the listener. The
 signal can wait on up to three additional file descriptors with this
 driver. The [service test](integration/service.rt) exercises the shutdown
 sequence, guard rejection, response mapping and typed state.
@@ -104,7 +110,11 @@ sequence, guard rejection, response mapping and typed state.
 ## Requests and responses
 
 `Request::push` consumes borrowed chunks until a complete head and framed
-body arrive. The request exposes `method()`, case-insensitive `header`, `query`,
+body arrive. For pipelining, use `push_from(&bytes, start, end)`. Its
+return value is the absolute offset of the first unread byte. Pass the
+remaining bytes to a new request once `is_complete()` returns true.
+`keep_alive()` reports whether the request permits connection reuse.
+The request exposes `method()`, case-insensitive `header`, `query`,
 `form` and binary `body` access. A query or form lookup returns the first
 matching field. URL decoding treats a plus as a space for query strings and
 forms. Each extracted `Param` owns up to 128 bytes and can be compared with
@@ -119,7 +129,10 @@ reserved framing headers and overflow produce a 500 response.
 
 The core is independent of the runtime and JSON codec. The
 [Rokio transport](transport/lib.rt) borrows the stream for each read and
-write. Dropping a worker releases its connection. A canceled write can leave
+write. Its standalone `receive` helper handles one request and discards
+read-ahead. Use `serve` for persistent connections. The builder still
+emits Connection: close by default. The server removes it only after
+checking framing and deciding to reuse the socket. Dropping a worker releases its connection. A canceled write can leave
 a partial response.
 
 ## Typed JSON
@@ -159,14 +172,14 @@ Encoding or response overflow yields 500.
 ## Limits and tests
 
 Use trusted loopback input only. The HTTP/1.0 and HTTP/1.1 parser handles
-one origin-form request per connection. It permits missing Host for local
+origin-form requests. It permits missing Host for local
 fixtures and rejects duplicate Host, duplicate Content-Length and Expect.
 HTTP/1.1 accepts a single chunked transfer coding without Content-Length.
 Chunks may span reads. Only decoded body bytes are stored. Size lines
 accept 1 to 16 hexadecimal digits followed by CRLF. Chunk extensions,
 trailers and additional transfer codings are rejected. The head and
 decoded body each have a 4,096-byte limit. Responses
-fit 2,048 bytes including headers. Keep-alive, streaming bodies, TLS, HTTP/2,
+fit 2,048 bytes including headers. Streaming bodies, TLS, HTTP/2,
 WebSockets, async middleware and automatic handler argument extraction remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and

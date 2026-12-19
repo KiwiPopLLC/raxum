@@ -193,3 +193,57 @@ pub struct Html<'a, const N: usize> { pub body: &'a [u8; N] }
 impl<'a, const N: usize> IntoResponse for Html<'a, N> {
     fn into_response(self) -> Response { Response::html(self.body, N) }
 }
+
+impl Response {
+    /// Remove the builder's close directive only for a self-delimited reply.
+    /// On failure the caller must close the connection after writing.
+    pub fn enable_keep_alive(&mut self, method: u8) -> bool {
+        if self.len > 2048 || self.len < 16 || !same(&self.bytes, 0, 9, b"HTTP/1.1 ") {
+            return false;
+        }
+        let no_body = same(&self.bytes, 9, 12, b"204") || same(&self.bytes, 9, 12, b"304");
+        let mut at = 0usize;
+        let mut close = 0usize;
+        let mut length = 0usize;
+        let mut framed = false;
+        while at + 1 < self.len {
+            let mut end = at;
+            while end < self.len && self.bytes[end] != 13 && self.bytes[end] != 10 { end += 1; }
+            if end + 1 >= self.len || self.bytes[end] != 13 || self.bytes[end + 1] != 10 { return false; }
+            if at == end {
+                let body = self.len - end - 2;
+                if close == 0 || (!framed && !no_body) { return false; }
+                if method == Method::HEAD || no_body {
+                    if body != 0 { return false; }
+                } else if body != length { return false; }
+                // The exact line "Connection: close\r\n" occupies 19 bytes.
+                let mut i = close;
+                while i + 19 < self.len { self.bytes[i] = self.bytes[i + 19]; i += 1; }
+                self.len = i;
+                return true;
+            }
+            if at > 0 {
+                let mut colon = at;
+                while colon < end && token(self.bytes[colon]) { colon += 1; }
+                if colon == at || colon == end || self.bytes[colon] != 58 { return false; }
+                if same(&self.bytes, at, colon, b"Connection") {
+                    if close != 0 || !same(&self.bytes, at, end, b"Connection: close") { return false; }
+                    close = at;
+                } else if same(&self.bytes, at, colon, b"Content-Length") {
+                    if framed || colon + 2 >= end || self.bytes[colon + 1] != 32 { return false; }
+                    let mut i = colon + 2;
+                    while i < end {
+                        let b = self.bytes[i];
+                        if b < 48 || b > 57 { return false; }
+                        length = length * 10 + (b - 48) as usize;
+                        if length > 2048 { return false; }
+                        i += 1;
+                    }
+                    framed = true;
+                } else if same(&self.bytes, at, colon, b"Transfer-Encoding") { return false; }
+            }
+            at = end + 2;
+        }
+        false
+    }
+}

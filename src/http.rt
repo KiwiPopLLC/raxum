@@ -27,6 +27,7 @@ enum Chunk { Size(usize, usize), SizeLf(usize), Data(usize), DataCr, DataLf, End
 
 #[derive(Drop)]
 pub struct Request {
+    persistent: bool,
     chunked: bool,
     chunk: Chunk,
     pub(crate) bytes: [u8; 8192],
@@ -69,7 +70,7 @@ struct Header { colon: usize, start: usize, end: usize, next: usize }
 impl Request {
     pub fn new() -> Request {
         Request {
-            chunked: false, chunk: Chunk::Size(0, 0),
+            persistent: false, chunked: false, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, method: Method::OTHER, complete: false, failed: false,
         }
@@ -77,8 +78,24 @@ impl Request {
 
     /// Feed a checked prefix. A parse error permanently invalidates this request.
     pub fn push<const N: usize>(&mut self, chunk: &[u8; N], n: usize) -> Result<bool, Status> {
-        if self.failed || n > N { self.failed = true; return Err(Status::BadRequest); }
-        let mut i = 0usize;
+        match self.push_from(chunk, 0, n) {
+            Ok(_) => Ok(self.complete),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn is_complete(&self) -> bool { self.complete && !self.failed }
+    pub fn keep_alive(&self) -> bool { self.is_complete() && self.persistent }
+
+    /// Feed chunk[start..n] and return the first byte not used by this request.
+    pub fn push_from<const N: usize>(&mut self, chunk: &[u8; N], start: usize, n: usize)
+        -> Result<usize, Status> {
+        if self.failed || start > n || n > N {
+            self.failed = true;
+            self.complete = false;
+            return Err(Status::BadRequest);
+        }
+        let mut i = start;
         while i < n && !self.complete {
             if self.chunked {
                 if let Err(status) = self.consume_chunk(chunk[i]) {
@@ -105,7 +122,7 @@ impl Request {
             self.complete = !self.chunked && self.head != 0 && k == self.head + self.body_len;
             i += 1;
         }
-        Ok(self.complete)
+        Ok(i)
     }
 
     pub(crate) fn matches<const N: usize>(&self, start: usize, value: &[u8; N]) -> bool {
@@ -166,6 +183,7 @@ impl Request {
         if !self.matches(i, b" HTTP/1.1\r\n") && !self.matches(i, b" HTTP/1.0\r\n") {
             return Err(Status::BadRequest);
         }
+        self.persistent = self.matches(i, b" HTTP/1.1\r\n") && self.method != Method::CONNECT;
         i += 11;
         self.headers = i;
         let mut length = false;
@@ -193,6 +211,20 @@ impl Request {
                     return Err(Status::BadRequest);
                 }
                 self.chunked = true;
+            } else if same(&self.bytes, i, h.colon, b"Connection") {
+                // A close token in any field wins, even across repeated fields.
+                let mut j = h.start;
+                while j < h.end {
+                    while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
+                    let start = j;
+                    while j < h.end && token(self.bytes[j]) { j += 1; }
+                    if same(&self.bytes, start, j, b"close") || same(&self.bytes, start, j, b"upgrade") {
+                        self.persistent = false;
+                    }
+                    while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
+                    if j < h.end && self.bytes[j] != 44 { return Err(Status::BadRequest); }
+                    j += 1;
+                }
             } else if same(&self.bytes, i, h.colon, b"Expect") {
                 return Err(Status::ExpectationFailed);
             } else if same(&self.bytes, i, h.colon, b"Host") {

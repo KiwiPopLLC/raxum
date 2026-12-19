@@ -103,6 +103,11 @@ async fn capacity(port: u16) -> u8 {
 async fn clients(port: u16, sender: oneshot::Sender<'_, ()>) -> u8 {
     let limited = capacity(port).await;
     if limited != 0 { return limited; }
+    let result = pipeline(port).await;
+    if result != 0 { return result; }
+    let mut idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 34 };
+    if !write(&mut idle, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await { return 35; }
+    if !expect(&mut idle, b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguard").await { return 36; }
     let a = match begin(port).await { Ok(s) => s, Err(_) => return 1 };
     let b = match begin(port).await { Ok(s) => s, Err(_) => return 2 };
     let c = match begin(port).await { Ok(s) => s, Err(_) => return 3 };
@@ -115,6 +120,8 @@ async fn clients(port: u16, sender: oneshot::Sender<'_, ()>) -> u8 {
     if !finish(c, true).await { return 7; }
     if !finish(a, true).await { return 8; }
     if !finish(b, false).await { return 9; }
+    let mut byte = [0u8; 1];
+    match timeout(1000, idle.read(&mut byte)).await { Ok(Ok(0)) => {}, _ => return 37 }
     0
 }
 
@@ -135,4 +142,35 @@ async fn checks() -> u8 {
 
 fn main() -> u8 {
     match rokio::block_on(timeout(4000, checks())) { Ok(Ok(n)) => n, _ => 99 }
+}
+
+async fn write<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool {
+    match stream.write_all(data, N).await { Ok(()) => true, Err(_) => false }
+}
+
+async fn expect<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool {
+    let mut at = 0usize;
+    let mut bytes = [0u8; 256];
+    while at < N {
+        let n = match stream.read(&mut bytes).await { Ok(n) => n, Err(_) => return false };
+        if n == 0 || n > N - at { return false; }
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i] != data[at] { return false; }
+            i += 1;
+            at += 1;
+        }
+    }
+    true
+}
+
+async fn pipeline(port: u16) -> u8 {
+    let mut stream = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 30 };
+    // One read may contain a full chunked request and both following heads.
+    let batch = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nHEAD / HTTP/1.1\r\nX-Mode: open\r\n\r\nGET / HTTP/1.1\r\nConnection: keep-alive, ClOsE\r\n\r\n";
+    if !write(&mut stream, batch).await { return 31; }
+    let expected = b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguardHTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 5\r\n\r\nguard";
+    if !expect(&mut stream, expected).await { return 32; }
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte).await { Ok(0) => 0, _ => 33 }
 }
