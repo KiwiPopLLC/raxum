@@ -60,6 +60,7 @@ fn main() -> u8 {
     let tail = request(b"PATCH /xy/a/b HTTP/1.1\r\n\r\n");
     match app.recognize(&tail) {
         Ok(m) => {
+            match m.as_str() { Ok(p) => if !p.is(b"/xy/{*rest}") { return 230; }, _ => return 231 }
             if m.handler != 5 { return 12; }
             match m.path(b"rest") { Ok(p) => if !p.is(b"a/b") { return 13; }, Err(_) => return 14 }
         }

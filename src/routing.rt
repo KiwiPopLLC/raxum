@@ -206,6 +206,12 @@ impl Route {
 pub struct MatchedPath<'a> { pub handler: u16, route: &'a Route, request: &'a Request }
 
 impl<'a> MatchedPath<'a> {
+    /// Return the route template before substituting captured values.
+    pub fn as_str(&self) -> Result<Param, Status> {
+        if self.route.len == 0 { return Err(Status::NotFound); }
+        Param::raw(&self.route.pattern, 0, self.route.len)
+    }
+
     pub fn path<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
         let route = self.route;
         let req = self.request;
