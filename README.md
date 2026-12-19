@@ -259,3 +259,9 @@ on all requests. Scoped and ordinary layers share the eight-layer limit
 and run in the same order. A scoped layer on a service without routes
 or an explicit fallback fails validation with -22. See the
 [service tests](integration/service.rt).
+
+The [JSON integration tests](tests/json.rt) include nested flattened
+Ravel records and a typed map for extra fields. They require matching
+Ravel and Ravel JSON checkouts with flatten support. Exceeding the
+destination map's entry limit returns 422, just like an incompatible
+field value. Exceeding the parser document capacity returns 413.

@@ -34,6 +34,8 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let flat = flat_cases();
+    if flat != 0 { return flat; }
     let rc = extractors();
     if rc != 0 { return rc; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 200) { return 1; }
@@ -89,4 +91,53 @@ fn extractors() -> u8 {
     match req.extract::<core::Option<Json<Input>>>() {
         Err(JsonRejection::BytesRejection(Status::BadRequest)) => 0, _ => 27,
     }
+}
+
+ravel::record! {
+    struct Payload {
+        #[ravel(flatten)]
+        input: Input,
+        #[ravel(flatten)]
+        extras: ravel_json::Map<u32, 1>,
+    }
+}
+
+ravel::record! {
+    struct Message {
+        #[ravel(flatten)]
+        payload: Payload,
+        #[ravel(alias = "ok")]
+        ready: bool,
+    }
+}
+
+fn flat_request<const N: usize>(wire: &[u8; N]) -> u16 {
+    let mut req = Request::new();
+    match req.push(wire, N) { Ok(true) => {}, _ => return 500 }
+    match req.extract::<Json<Message>>() {
+        Ok(Json(v)) => {
+            if v.payload.input.id != 7 || v.payload.extras.len() != 1 || !v.ready { return 501; }
+            let response = Json(v).into_response();
+            let expected = b"{\"id\":7,\"x\":2,\"ready\":true}";
+            if response.len < 27 { return 502; }
+            let mut i = 0usize;
+            while i < 27 {
+                if response.bytes[response.len - 27 + i] != expected[i] { return 503; }
+                i += 1;
+            }
+            200
+        }
+        Err(e) => match e.status() {
+            Status::UnprocessableEntity => 422,
+            Status::PayloadTooLarge => 413,
+            _ => 504,
+        }
+    }
+}
+
+fn flat_cases() -> u8 {
+    if flat_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"ok\":true,\"x\":2,\"id\":7}") != 200 { return 31; }
+    if flat_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"ok\":true,\"x\":false,\"id\":7}") != 422 { return 32; }
+    if flat_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"ok\":true,\"x\":2,\"y\":3,\"id\":7}") != 422 { return 33; }
+    0
 }
