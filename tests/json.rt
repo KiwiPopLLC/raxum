@@ -34,6 +34,10 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    if !untagged(b"7", 200) || !untagged(b"{\"id\":7}", 200) { return 79; }
+    if !untagged(b"false", 422) || !untagged(b"[", 400) { return 80; }
+    let url = forms();
+    if url != 0 { return url; }
     let created = (201u16, Json(Input { id: 7 })).into_response();
     if created.bytes[11] != 49 || created.bytes[created.len - 2] != 55 { return 34; }
     let flat = flat_cases();
@@ -142,4 +146,73 @@ fn flat_cases() -> u8 {
     if flat_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"ok\":true,\"x\":false,\"id\":7}") != 422 { return 32; }
     if flat_request(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 30\r\n\r\n{\"ok\":true,\"x\":2,\"y\":3,\"id\":7}") != 422 { return 33; }
     0
+}
+
+use raxum_json::{Form, Query};
+#[derive(Serialize, Deserialize, Drop)]
+struct Page { page: u8, ok: bool, name: ravel::Text, extra: core::Option<u32> }
+
+fn form_case<const N: usize, const M: usize>(wire: &[u8; N], expected: &[u8; M], status: u16, query: bool) -> bool {
+    let mut req = Request::new();
+    match req.push(wire, N) { Ok(true) => {}, _ => return false }
+    let response = if query {
+        let parts: Result<Query<Page>, Status> = req.extract_parts();
+        match parts { Ok(Query(v)) => Form(v).into_response(), Err(e) => e.into_response() }
+    } else {
+        let body: Result<Form<Page>, Status> = req.extract();
+        match body { Ok(form) => form.into_response(), Err(e) => e.into_response() }
+    };
+    if response.len < 12 || response.len < M { return false; }
+    let code = (response.bytes[9] as u16 - 48) * 100
+        + (response.bytes[10] as u16 - 48) * 10 + response.bytes[11] as u16 - 48;
+    if code != status { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if response.bytes[response.len - M + i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn forms() -> u8 {
+    if !form_case(b"GET /?page=002&ok=true&name=a+b%26%3D HTTP/1.1\r\n\r\n",
+        b"Content-Type: application/x-www-form-urlencoded\r\n\r\npage=2&ok=true&name=a+b%26%3D", 200, true) { return 71; }
+    if !form_case(b"HEAD /?page=2&ok=on&name=abc&extra= HTTP/1.1\r\n\r\n",
+        b"page=2&ok=true&name=abc", 200, false) { return 72; }
+    if !form_case(b"GET /?page=256&ok=true&name=x HTTP/1.1\r\n\r\n", b"", 400, true) { return 73; }
+    if !form_case(b"GET /?page=1&page=2&ok=true&name=x HTTP/1.1\r\n\r\n", b"", 400, true) { return 74; }
+    if !form_case(b"GET /?page=2&ok=true&name=%ZZ HTTP/1.1\r\n\r\n",
+        b"page=2&ok=true&name=%25ZZ", 200, true) { return 75; }
+    if !form_case(b"POST / HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n", b"", 415, false) { return 76; }
+    if !form_case(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 20\r\n\r\npage=2&ok=1&name=abc",
+        b"", 422, false) { return 77; }
+    if !form_case(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 29\r\n\r\npage=2&ok=true&name=x&extra=5",
+        b"page=2&ok=true&name=x&extra=5", 200, false) { return 78; }
+    0
+}
+
+ravel::record! {
+    #[ravel(untagged)]
+    enum Item { Id(u32), Entry { id: u32 } }
+}
+
+fn untagged<const N: usize>(body: &[u8; N], expected: u16) -> bool {
+    let mut doc = Document::<12, 64>::new();
+    let response = match Json::<Item>::from_bytes(body, N, &mut doc) {
+        Ok(json) => json.into_response(),
+        Err(e) => e.into_response(),
+    };
+    if response.len < 12 { return false; }
+    let code = (response.bytes[9] as u16 - 48) * 100
+        + (response.bytes[10] as u16 - 48) * 10 + response.bytes[11] as u16 - 48;
+    if code != expected { return false; }
+    if code == 200 {
+        if response.len < N { return false; }
+        let mut i = 0usize;
+        while i < N {
+            if response.bytes[response.len - N + i] != body[i] { return false; }
+            i += 1;
+        }
+    }
+    true
 }

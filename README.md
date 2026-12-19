@@ -294,3 +294,27 @@ failures visible, an ordinary status tuple preserves all 500 responses,
 including deliberate ones. Use `(ForceStatusCode(202), body)` to override
 that behavior. Selecting 204 or 304 suppresses the body and Content-Length.
 Invalid headers and capacity failures produce a bounded 500 response.
+
+### Typed queries and forms
+
+The optional `raxum_json` adapter provides Ravel-backed Query and Form
+alongside Json. See [the extractor tests](tests/json.rt).
+
+```rust
+let page: Result<Query<Page>, Status> = req.extract_parts();
+let submission: Result<Form<Page>, Status> = req.extract();
+```
+
+Query reads the query string. Its `try_from_uri` takes the parsed request.
+Form uses the query for GET and HEAD. Other methods require
+`application/x-www-form-urlencoded`. Invalid records return 400 for the
+query, 422 for a form body and 415 for unsupported media. Form responses
+encode spaces as plus, percent-escape other reserved bytes, omit null
+values and return 500 on encoding failure.
+
+Use flat records with text, bool, numeric and optional fields. Decoding
+accepts up to 32 pairs, 128 decoded bytes per component and 4096 raw bytes.
+Repeated scalar fields are errors. Repeated sequence fields, nested objects,
+lossy UTF-8 conversion and field-path error messages are not implemented.
+Numeric input uses Ravel decimal syntax after normalizing a leading plus
+and leading zeros. Encoded responses allow 1792 body bytes.

@@ -1,0 +1,227 @@
+//! Flat URL-encoded records. Keep tokens as text until a field requests a type.
+use raxum::{Request, Response, Status};
+use raxum::extract::{FromRequest, FromRequestParts, Raw};
+use raxum::response::IntoResponse;
+use raxum::http::Method;
+use ravel::{Decimal, Deserialize, Deserializer, Document, Error, Kind, Serialize, Serializer, Text, ValueRef};
+
+#[derive(Drop)]
+pub struct Query<T>(pub T);
+#[derive(Drop)]
+pub struct Form<T>(pub T);
+
+impl<T: Deserialize> Query<T> {
+    pub fn try_from_uri(req: &Request) -> Result<Self, Status> {
+        let raw = match req.raw_query() { Ok(v) => v, Err(e) => return Err(e) };
+        match decode(raw) { Ok(v) => Ok(Query(v)), Err(_) => Err(Status::BadRequest) }
+    }
+}
+
+impl<'a, T: Deserialize> FromRequestParts<'a> for Query<T> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { Query::try_from_uri(req) }
+}
+
+impl<'a, T: Deserialize> FromRequest<'a> for Form<T> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        let raw = match req.raw_form() { Ok(v) => v, Err(e) => return Err(e) };
+        match decode(core::Option::Some(raw)) {
+            Ok(v) => Ok(Form(v)),
+            Err(_) => if req.method() == Method::GET || req.method() == Method::HEAD {
+                Err(Status::BadRequest)
+            } else { Err(Status::UnprocessableEntity) },
+        }
+    }
+}
+
+fn hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 16 }
+}
+
+fn token(doc: &mut Document<66, 4096>, src: &[u8; 4096], mut i: usize, end: usize) -> Result<(), Error> {
+    let mut bytes = [0u8; 128];
+    let mut n = 0usize;
+    while i < end {
+        if n == 128 { return Err(Error::Capacity); }
+        let mut b = src[i];
+        i += 1;
+        if b == b'+' { b = 32; }
+        else if b == b'%' && end - i >= 2 {
+            let hi = hex(src[i]);
+            let lo = hex(src[i + 1]);
+            if hi < 16 && lo < 16 { b = hi * 16 + lo; i += 2; }
+        }
+        bytes[n] = b;
+        n += 1;
+    }
+    doc.serialize_str(&bytes, n)
+}
+
+fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
+    let mut src = [0u8; 4096];
+    let len = match raw {
+        core::Option::None => 0usize,
+        core::Option::Some(v) => match v.copy_to(&mut src) { Ok(n) => n, _ => return Err(Error::Capacity) },
+    };
+    let mut doc = Document::<66, 4096>::new();
+    if let Err(e) = doc.serialize_map() { return Err(e); }
+    let mut i = 0usize;
+    while i < len {
+        if src[i] == b'&' { i += 1; continue; }
+        let start = i;
+        while i < len && src[i] != b'=' && src[i] != b'&' { i += 1; }
+        if let Err(e) = token(&mut doc, &src, start, i) { return Err(e); }
+        if i < len && src[i] == b'=' { i += 1; }
+        let value = i;
+        while i < len && src[i] != b'&' { i += 1; }
+        if let Err(e) = token(&mut doc, &src, value, i) { return Err(e); }
+    }
+    if let Err(e) = doc.end() { return Err(e); }
+    match doc.root() { Ok(root) => T::deserialize(&Field(root)), Err(e) => Err(e) }
+}
+
+#[derive(Drop)]
+struct Field<'a>(ValueRef<'a, 66, 4096>);
+
+impl<'a> Field<'a> {
+    fn number(&self) -> Result<Decimal, Error> {
+        let mut buf = [0u8; 128];
+        let n = match self.0.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
+        if n == 0 { return Err(Error::Number); }
+        let mut i = if buf[0] == b'+' || buf[0] == b'-' { 1usize } else { 0usize };
+        if i == n || buf[i] < 48 || buf[i] > 57 { return Err(Error::Number); }
+        let mut j = if buf[0] == b'-' { 1usize } else { 0usize };
+        while i + 1 < n && buf[i] == 48 && buf[i + 1] >= 48 && buf[i + 1] <= 57 { i += 1; }
+        while i < n { buf[j] = buf[i]; j += 1; i += 1; }
+        Decimal::from_slice(&buf, j)
+    }
+}
+
+macro_rules! numeric {
+    ($method:ident, $ty:ty) => {
+        fn $method(&self) -> Result<$ty, Error> {
+            match self.number() { Ok(v) => v.$method(), Err(e) => Err(e) }
+        }
+    };
+}
+
+impl<'a> Deserializer for Field<'a> {
+    fn kind(&self) -> Kind {
+        if self.0.is_string() && self.0.len() == 0 { return Kind::Null; }
+        self.0.kind()
+    }
+    fn len(&self) -> usize { self.0.len() }
+    fn get<const N: usize>(&self, key: &[u8; N], len: usize) -> Result<Self, Error> {
+        match self.0.get(key, len) { Ok(v) => Ok(Field(v)), Err(e) => Err(e) }
+    }
+    fn get_entry(&self, i: usize) -> Result<(Self, Self), Error> {
+        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k),Field(v))), Err(e) => Err(e) }
+    }
+    fn get_index(&self, _i: usize) -> Result<Self, Error> { Err(Error::TypeMismatch) }
+    fn copy_to<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<usize, Error> { self.0.copy_to(bytes) }
+    fn as_str(&self) -> Result<Text, Error> { self.0.as_str() }
+    fn as_bool(&self) -> Result<bool, Error> {
+        if self.0.equals(b"true", 4) || self.0.equals(b"on", 2) { return Ok(true); }
+        if self.0.equals(b"false", 5) { return Ok(false); }
+        Err(Error::TypeMismatch)
+    }
+    numeric!(as_u64, u64);
+    numeric!(as_i64, i64);
+    numeric!(as_u128, u128);
+    numeric!(as_i128, i128);
+    numeric!(as_f32, f32);
+    numeric!(as_f64, f64);
+}
+
+#[derive(Drop)]
+struct Encoded { bytes: [u8; 1792], len: usize }
+
+impl Encoded {
+    fn push(&mut self, b: u8) -> Result<(), Error> {
+        if self.len == 1792 { return Err(Error::Capacity); }
+        self.bytes[self.len] = b;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn literal<const N: usize>(&mut self, text: &[u8; N]) -> Result<(), Error> {
+        let mut i = 0usize;
+        while i < N {
+            if let Err(e) = self.push(text[i]) { return Err(e); }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn component(&mut self, value: &ValueRef<'_, 66, 4096>) -> Result<(), Error> {
+        let mut buf = [0u8; 128];
+        if value.is_boolean() {
+            return match value.as_bool() {
+                Ok(true) => self.literal(b"true"), Ok(false) => self.literal(b"false"), Err(e) => Err(e),
+            };
+        }
+        let n = match value.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
+        let mut i = 0usize;
+        let digits = b"0123456789ABCDEF";
+        while i < n {
+            let b = buf[i];
+            if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || b == b'*' || b == b'-' || b == b'.' || b == b'_' {
+                if let Err(e) = self.push(b) { return Err(e); }
+            } else if b == 32 {
+                if let Err(e) = self.push(b'+') { return Err(e); }
+            } else {
+                if let Err(e) = self.push(b'%') { return Err(e); }
+                if let Err(e) = self.push(digits[(b / 16) as usize]) { return Err(e); }
+                if let Err(e) = self.push(digits[(b % 16) as usize]) { return Err(e); }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn encode<T: Serialize>(&mut self, data: &T) -> Result<(), Error> {
+        let mut doc = Document::<66, 4096>::new();
+        if let Err(e) = ravel::to_value(data, &mut doc) { return Err(e); }
+        let root = match doc.root() { Ok(r) => r, Err(e) => return Err(e) };
+        if !root.is_object() { return Err(Error::TypeMismatch); }
+        let mut i = 0usize;
+        while i < root.len() {
+            let (k,v) = match root.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) };
+            i += 1;
+            if v.is_null() { continue; }
+            if self.len > 0 { if let Err(e) = self.push(b'&') { return Err(e); } }
+            if let Err(e) = self.component(&k) { return Err(e); }
+            if let Err(e) = self.push(b'=') { return Err(e); }
+            if let Err(e) = self.component(&v) { return Err(e); }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Serialize + Drop> IntoResponse for Form<T> {
+    fn into_response(self) -> Response {
+        let mut encoded = Encoded { bytes: [0u8; 1792], len: 0 };
+        if let Err(_) = encoded.encode(&self.0) { return Response::error(Status::Internal); }
+        Response::builder().header(b"Content-Type", b"application/x-www-form-urlencoded")
+            .body(&encoded.bytes, encoded.len)
+    }
+}
+
+macro_rules! deref {
+    ($name:ident) => {
+        impl<T> core::ops::Deref for $name<T> {
+            type Target = T;
+            fn deref(&self) -> &T { &self.0 }
+        }
+        impl<T> core::ops::DerefMut for $name<T> {
+            fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+        }
+    };
+}
+deref!(Query);
+deref!(Form);
