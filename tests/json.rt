@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let result = lists(); if result != 0 { return result; }
     let rc = rejections(); if rc != 0 { return rc; }
     let rc = limits(); if rc != 0 { return rc; }
     let n = characters(); if n != 0 { return n; }
@@ -494,5 +495,42 @@ fn rejections() -> u8 {
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json; p=\"open\r\n\r\n", 415) { return 191; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json; broken\r\n\r\n", 415) { return 192; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json+other\r\nContent-Length: 3\r\n\r\n[7]", 200) { return 193; }
+    0
+}
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Search {
+    tag: ravel::Sequence<ravel::Text, 4>,
+    page: core::Option<u8>,
+    title: core::Option<ravel::Text>,
+}
+
+#[derive(Serialize, Deserialize, Drop)]
+struct Numbers { x: ravel::Sequence<ravel::Optional<u8>, 3> }
+
+fn lists() -> u8 {
+    if !typed_form::<Search, _, _>(b"GET /?tag=two+words&page=3&%74ag=%26&title= HTTP/1.1\r\n\r\n",
+        b"tag=two+words&tag=%26&page=3&title=", 200, true) { return 201; }
+    if !typed_form::<Search, _, _>(b"HEAD /?tag=&page= HTTP/1.1\r\n\r\n",
+        b"tag=", 200, false) { return 202; }
+    if !typed_form::<Search, _, _>(b"GET /?tag=ok&page=1&page=2 HTTP/1.1\r\n\r\n",
+        b"", 400, true) { return 203; }
+    if !typed_form::<Search, _, _>(b"GET /?tag=%E2%82A&tag=%FF&tag=%F0%9F%98%80 HTTP/1.1\r\n\r\n",
+        b"tag=%EF%BF%BDA&tag=%EF%BF%BD&tag=%F0%9F%98%80", 200, true) { return 204; }
+    if !typed_form::<Search, _, _>(b"GET /?tag=a&tag=b&tag=c&tag=d&tag=e HTTP/1.1\r\n\r\n",
+        b"", 400, true) { return 205; }
+    if !typed_form::<Numbers, _, _>(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nx=&x=4&x=",
+        b"x=4", 200, false) { return 206; }
+    if !typed_form::<Numbers, _, _>(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\n\r\nx=2&x=256",
+        b"", 422, false) { return 207; }
+    if !typed_form::<ravel::Map<ravel::Sequence<u8, 3>, 2>, _, _>(
+        b"GET /?first=23&second=42&first=1 HTTP/1.1\r\n\r\n",
+        b"first=23&first=1&second=42", 200, true) { return 208; }
+    if !typed_form::<ravel::Sequence<(ravel::Text, i32), 3>, _, _>(
+        b"GET /?foo=1&bar=2&foo=3 HTTP/1.1\r\n\r\n",
+        b"foo=1&bar=2&foo=3", 200, true) { return 209; }
+    if !typed_form::<ravel::Sequence<(ravel::Text, ravel::Text), 3>, _, _>(
+        b"GET /?%FF=x&%FF=y HTTP/1.1\r\n\r\n",
+        b"%EF%BF%BD=x&%EF%BF%BD=y", 200, true) { return 210; }
     0
 }

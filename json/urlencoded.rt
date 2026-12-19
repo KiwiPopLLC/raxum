@@ -58,7 +58,38 @@ fn token(doc: &mut Document<66, 4096>, src: &[u8; 4096], mut i: usize, end: usiz
         bytes[n] = b;
         n += 1;
     }
-    doc.serialize_str(&bytes, n)
+    if ravel::utf8_error(&bytes, n) == n { return doc.serialize_str(&bytes, n); }
+    // form_urlencoded uses UTF-8 replacement per maximal invalid subpart.
+    // A bad continuation can start another character, so leave it for the next pass.
+    let mut out = [0u8; 128];
+    let mut written = 0usize;
+    let mut at = 0usize;
+    while at < n {
+        let first = bytes[at];
+        let width = if first < 128 { 1usize } else if first < 194 || first > 244 { 0 }
+            else if first < 224 { 2 } else if first < 240 { 3 } else { 4 };
+        let mut used = 1usize;
+        while used < width && at + used < n {
+            let b = bytes[at + used];
+            if b < 128 || b > 191 { break; }
+            if used == 1 && ((first == 224 && b < 160) || (first == 237 && b >= 160)
+                || (first == 240 && b < 144) || (first == 244 && b > 143)) { break; }
+            used += 1;
+        }
+        if used != width {
+            if written > 125 { return Err(Error::Capacity); }
+            out[written] = 239;
+            out[written + 1] = 191;
+            out[written + 2] = 189;
+            written += 3;
+        } else {
+            if written + used > 128 { return Err(Error::Capacity); }
+            let mut j = 0usize;
+            while j < used { out[written] = bytes[at + j]; written += 1; j += 1; }
+        }
+        at += used;
+    }
+    doc.serialize_str(&out, written)
 }
 
 fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
@@ -81,15 +112,47 @@ fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
         if let Err(e) = token(&mut doc, &src, value, i) { return Err(e); }
     }
     if let Err(e) = doc.end() { return Err(e); }
-    match doc.root() { Ok(root) => T::deserialize(&Field(root, false)), Err(e) => Err(e) }
+    let root = match doc.root() { Ok(v) => v, Err(e) => return Err(e) };
+    let mut groups = Groups { first: [0usize; 32], group: [0usize; 32], counts: [0usize; 32], len: 0 };
+    if root.len() > 32 { return Err(Error::Capacity); }
+    let mut at = 0usize;
+    while at < root.len() {
+        let key = match root.get_entry(at) { Ok((k, _)) => k, Err(e) => return Err(e) };
+        let text = match key.as_str() { Ok(t) => t, Err(e) => return Err(e) };
+        let mut g = 0usize;
+        while g < groups.len {
+            let prev = match root.get_entry(groups.first[g]) { Ok((k, _)) => k, Err(e) => return Err(e) };
+            if prev.equals(text.bytes(), text.len()) { break; }
+            g += 1;
+        }
+        if g == groups.len { groups.first[g] = at; groups.len += 1; }
+        groups.group[at] = g;
+        groups.counts[g] += 1;
+        at += 1;
+    }
+    T::deserialize(&Field(root, View::Root(&groups)))
 }
 
+// Map access groups equal decoded keys. Sequence access at the root
+// preserves all pairs in wire order, including interleaved duplicates.
 #[derive(Drop)]
-struct Field<'a>(ValueRef<'a, 66, 4096>, bool);
+struct Groups { first: [usize; 32], group: [usize; 32], counts: [usize; 32], len: usize }
+
+#[derive(Copy, Drop)]
+enum View<'a> { Root(&'a Groups), Values(&'a Groups, usize), Pair(usize), Part, Path }
+
+#[derive(Drop)]
+struct Field<'a>(ValueRef<'a, 66, 4096>, View<'a>);
 
 impl<'a> Field<'a> {
+    fn path(&self) -> bool { match self.1 { View::Path => true, _ => false } }
+
     fn scalar(&self) -> Result<ValueRef<'a, 66, 4096>, Error> {
-        if self.1 && self.0.is_object() {
+        if let View::Values(groups, g) = self.1 {
+            if groups.counts[g] != 1 { return Err(Error::DuplicateKey); }
+            return match self.0.get_entry(groups.first[g]) { Ok((_, v)) => Ok(v), Err(e) => Err(e) };
+        }
+        if self.path() && self.0.is_object() {
             if self.0.len() != 1 { return Err(Error::Index); }
             return match self.0.get_entry(0) { Ok((_, v)) => Ok(v), Err(e) => Err(e) };
         }
@@ -120,7 +183,7 @@ macro_rules! numeric {
 impl<'a> Deserializer for Field<'a> {
     fn deserialize_char<T, V: ravel::Visitor<T>>(&self, visitor: &mut V) -> Result<T, Error> {
         // A single path capture is exposed as a scalar even at the map root.
-        if !self.1 { return self.deserialize_str(visitor); }
+        if !self.path() { return self.deserialize_str(visitor); }
         let value = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
         match char::deserialize(&value) {
             Ok(c) => visitor.visit_char(c), Err(e) => Err(e),
@@ -128,26 +191,91 @@ impl<'a> Deserializer for Field<'a> {
     }
 
     fn kind(&self) -> Kind {
-        if !self.1 && self.0.is_string() && self.0.len() == 0 { return Kind::Null; }
-        self.0.kind()
+        match self.1 {
+            View::Pair(_) => Kind::Array,
+            View::Values(groups, g) => if groups.counts[g] > 1 { Kind::Array } else { Kind::String },
+            _ => self.0.kind(),
+        }
     }
-    fn len(&self) -> usize { self.0.len() }
+    fn is_none<T: Deserialize>(&self) -> bool {
+        if self.path() || !T::is_numeric_or_bool() { return false; }
+        match self.scalar() { Ok(v) => v.is_string() && v.len() == 0, _ => false }
+    }
+    fn len(&self) -> usize {
+        match self.1 {
+            View::Root(groups) => groups.len,
+            View::Pair(_) => 2,
+            View::Values(groups, g) => if groups.counts[g] > 1 { groups.counts[g] }
+                else { match self.scalar() { Ok(v) => v.len(), Err(_) => 0 } },
+            _ => self.0.len(),
+        }
+    }
     fn get<const N: usize>(&self, key: &[u8; N], len: usize) -> Result<Self, Error> {
-        match self.0.get(key, len) { Ok(v) => Ok(Field(v, self.1)), Err(e) => Err(e) }
+        if self.path() {
+            return match self.0.get(key, len) { Ok(v) => Ok(Field(v, View::Path)), Err(e) => Err(e) };
+        }
+        if let View::Root(groups) = self.1 {
+            let mut i = 0usize;
+            while i < groups.len {
+                let k = match self.0.get_entry(groups.first[i]) { Ok((v, _)) => v, Err(e) => return Err(e) };
+                if k.equals(key, len) { return Ok(Field(self.0, View::Values(groups, i))); }
+                i += 1;
+            }
+            return Err(Error::MissingKey);
+        }
+        Err(Error::TypeMismatch)
     }
     fn get_entry(&self, i: usize) -> Result<(Self, Self), Error> {
-        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k, self.1),Field(v, self.1))), Err(e) => Err(e) }
+        if let View::Root(groups) = self.1 {
+            if i >= groups.len { return Err(Error::Index); }
+            return match self.0.get_entry(groups.first[i]) {
+                Ok((k, _)) => Ok((Field(k, View::Part), Field(self.0, View::Values(groups, i)))),
+                Err(e) => Err(e),
+            };
+        }
+        if !self.path() { return Err(Error::TypeMismatch); }
+        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k, View::Path), Field(v, View::Path))), Err(e) => Err(e) }
+    }
+    fn sequence_len(&self) -> Result<usize, Error> {
+        match self.1 {
+            View::Root(_) => Ok(self.0.len()),
+            View::Values(groups, g) => Ok(groups.counts[g]),
+            View::Path => self.tuple_len(),
+            _ => Err(Error::TypeMismatch),
+        }
     }
     fn tuple_len(&self) -> Result<usize, Error> {
-        if self.1 && self.0.is_object() { Ok(self.0.len()) } else { Err(Error::TypeMismatch) }
+        if let View::Pair(_) = self.1 { return Ok(2); }
+        if self.path() && self.0.is_object() { Ok(self.0.len()) } else { Err(Error::TypeMismatch) }
     }
     fn check_tuple_struct_len(&self, expected: usize) -> Result<(), Error> {
-        if self.1 && self.0.is_object() && self.0.len() != expected { return Err(Error::Index); }
+        if self.path() && self.0.is_object() && self.0.len() != expected { return Err(Error::Index); }
         Ok(())
     }
-    fn get_index(&self, i: usize) -> Result<Self, Error> {
-        if !self.1 { return Err(Error::TypeMismatch); }
-        match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, true)), Err(e) => Err(e) }
+    fn get_index(&self, mut i: usize) -> Result<Self, Error> {
+        match self.1 {
+            View::Root(_) => if i < self.0.len() { Ok(Field(self.0, View::Pair(i))) } else { Err(Error::Index) },
+            View::Values(groups, g) => {
+                let mut at = groups.first[g];
+                while at < self.0.len() {
+                    if groups.group[at] == g {
+                        if i == 0 {
+                            return match self.0.get_entry(at) { Ok((_, v)) => Ok(Field(v, View::Part)), Err(e) => Err(e) };
+                        }
+                        i -= 1;
+                    }
+                    at += 1;
+                }
+                Err(Error::Index)
+            }
+            View::Pair(at) => {
+                let (k, v) = match self.0.get_entry(at) { Ok(pair) => pair, Err(e) => return Err(e) };
+                if i > 1 { return Err(Error::Index); }
+                Ok(Field(if i == 0 { k } else { v }, View::Part))
+            }
+            View::Path => match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, View::Path)), Err(e) => Err(e) },
+            View::Part => Err(Error::TypeMismatch),
+        }
     }
     fn copy_to<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<usize, Error> {
         match self.scalar() { Ok(v) => v.copy_to(bytes), Err(e) => Err(e) }
@@ -157,7 +285,7 @@ impl<'a> Deserializer for Field<'a> {
     }
     fn as_bool(&self) -> Result<bool, Error> {
         let v = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
-        if v.equals(b"true", 4) || (!self.1 && v.equals(b"on", 2)) { return Ok(true); }
+        if v.equals(b"true", 4) || (!self.path() && v.equals(b"on", 2)) { return Ok(true); }
         if v.equals(b"false", 5) { return Ok(false); }
         Err(Error::TypeMismatch)
     }
@@ -189,7 +317,7 @@ impl Encoded {
         Ok(())
     }
 
-    fn component(&mut self, value: &ValueRef<'_, 66, 4096>) -> Result<(), Error> {
+    fn component(&mut self, value: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
         let mut buf = [0u8; 128];
         if value.is_boolean() {
             return match value.as_bool() {
@@ -216,20 +344,45 @@ impl Encoded {
         Ok(())
     }
 
+    fn pair(&mut self, key: &ValueRef<'_, 130, 4096>, value: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
+        if value.is_null() { return Ok(()); }
+        if value.is_array() || value.is_object() { return Err(Error::TypeMismatch); }
+        if self.len > 0 { if let Err(e) = self.push(b'&') { return Err(e); } }
+        if let Err(e) = self.component(key) { return Err(e); }
+        if let Err(e) = self.push(b'=') { return Err(e); }
+        self.component(value)
+    }
+
+    fn entry(&mut self, k: &ValueRef<'_, 130, 4096>, v: &ValueRef<'_, 130, 4096>) -> Result<(), Error> {
+        if !v.is_array() { return self.pair(k, v); }
+        let mut i = 0usize;
+        while i < v.len() {
+            let item = match v.get_index(i) { Ok(x) => x, Err(e) => return Err(e) };
+            if let Err(e) = self.pair(k, &item) { return Err(e); }
+            i += 1;
+        }
+        Ok(())
+    }
+
     fn encode<T: Serialize>(&mut self, data: &T) -> Result<(), Error> {
-        let mut doc = Document::<66, 4096>::new();
+        // 32 (key, value) tuples use 96 nodes plus the outer sequence.
+        let mut doc = Document::<130, 4096>::new();
         if let Err(e) = ravel::to_value(data, &mut doc) { return Err(e); }
         let root = match doc.root() { Ok(r) => r, Err(e) => return Err(e) };
-        if !root.is_object() { return Err(Error::TypeMismatch); }
+        if !root.is_object() && !root.is_array() { return Err(Error::TypeMismatch); }
         let mut i = 0usize;
         while i < root.len() {
-            let (k,v) = match root.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) };
+            let (k, v) = if root.is_array() {
+                let pair = match root.get_index(i) { Ok(p) => p, Err(e) => return Err(e) };
+                if !pair.is_array() || pair.len() != 2 { return Err(Error::TypeMismatch); }
+                let key = match pair.get_index(0) { Ok(x) => x, Err(e) => return Err(e) };
+                let value = match pair.get_index(1) { Ok(x) => x, Err(e) => return Err(e) };
+                (key, value)
+            } else {
+                match root.get_entry(i) { Ok(pair) => pair, Err(e) => return Err(e) }
+            };
+            if let Err(e) = self.entry(&k, &v) { return Err(e); }
             i += 1;
-            if v.is_null() { continue; }
-            if self.len > 0 { if let Err(e) = self.push(b'&') { return Err(e); } }
-            if let Err(e) = self.component(&k) { return Err(e); }
-            if let Err(e) = self.push(b'=') { return Err(e); }
-            if let Err(e) = self.component(&v) { return Err(e); }
         }
         Ok(())
     }
@@ -279,7 +432,7 @@ impl<T: Deserialize> Path<T> {
         }
         if let Err(_) = doc.end() { return Err(Status::Internal); }
         let root = match doc.root() { Ok(v) => v, _ => return Err(Status::Internal) };
-        match T::deserialize(&Field(root, true)) {
+        match T::deserialize(&Field(root, View::Path)) {
             Ok(v) => Ok(Path(v)),
             Err(Error::Index) => Err(Status::Internal),
             Err(_) => Err(Status::BadRequest),

@@ -433,15 +433,41 @@ query, 422 for a form body and 415 for unsupported media. Form responses
 encode spaces as plus, percent-escape other reserved bytes, omit null
 values and return 500 on encoding failure.
 
-Use flat records with text, `char`, bool, numeric and optional fields.
-A character field accepts one Unicode scalar after URL decoding.
-For example, `?c=%F0%9F%98%80` produces a single emoji and `?c=ab`
-fails with 400. Decoding
-accepts up to 32 pairs, 128 decoded bytes per component and 4096 raw bytes.
-Repeated scalar fields are errors. Repeated sequence fields, nested objects,
-lossy UTF-8 conversion and field-path error messages are not implemented.
-Numeric input uses Ravel decimal syntax after normalizing a leading plus
-and leading zeros. Encoded responses allow 1792 body bytes.
+Use flat records with text, `char`, bool, numeric, optional and
+`ravel::Sequence` fields. Repeated keys require a sequence. For example,
+`?tag=rust&page=2&tag=rattle` produces two tags in arrival order.
+
+```rattle
+#[derive(Serialize, Deserialize, Drop)]
+struct Search {
+    tag: ravel::Sequence<ravel::Text, 8>,
+    page: core::Option<u8>,
+}
+```
+
+A single tag produces a one-element sequence. Wrap it in
+`core::Option` to accept an absent tag. For `?tag=&page=`, the tag is an
+empty string and page is absent. Empty optional numbers and booleans
+decode as `None`. Empty optional strings are present. An invalid value
+or a list exceeding its declared capacity rejects the request.
+
+Use `ravel::Map<ravel::Sequence<u8, 4>, 8>` for dynamic keys, or
+`ravel::Sequence<(ravel::Text, ravel::Text), 32>` for ordered pairs.
+Encoding a map groups values by key. Encoding ordered pairs preserves
+interleaved keys. Each non-null list element generates one pair.
+
+Both keys and values use percent decoding and UTF-8 replacement.
+Malformed percent escapes stay literal. A character field accepts one
+Unicode scalar after decoding. For example, `?c=%F0%9F%98%80` produces
+one emoji and `?c=ab` fails with 400.
+
+Decoding accepts up to 32 pairs and 4096 raw bytes. Each decoded
+component fits 128 bytes after replacement, with 4096 bytes of shared
+text storage. Form responses have 130 document nodes, 4096 bytes of
+text storage and a 1792-byte encoded body limit. Numeric input uses
+Ravel decimal syntax after normalizing a leading plus and leading
+zeros. Nested objects, nested lists and field-path error messages
+remain unsupported.
 
 ### Listeners and connection limits
 
