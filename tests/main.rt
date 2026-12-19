@@ -126,7 +126,35 @@ fn invalid<const N: usize>(input: &[u8; N]) -> bool {
     match r.push(b"0\r\n\r\n", 5) { Err(Status::BadRequest) => true, _ => false }
 }
 
+fn trailers<const N: usize>(data: &[u8; N]) -> u8 {
+    let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX-Check: first\r\n\r\n");
+    let mut i = 0usize;
+    while i < N {
+        match req.push(&[data[i]], 1) {
+            Ok(done) => if done != (i + 1 == N) { return 201; }, _ => return 202,
+        }
+        i += 1;
+    }
+    match req.header(b"x-check") { Ok(v) => if !v.is(b"first") { return 203; }, _ => return 204 }
+    match req.trailer(b"X-CHECK") { Ok(v) => if !v.is(b"last") { return 205; }, _ => return 206 }
+    match req.trailer(b"Trace") { Ok(v) => if !v.is(b"ok") { return 207; }, _ => return 208 }
+    if let Ok(_) = req.header(b"Trace") { return 209; }
+    let mut out = [0u8; 1];
+    match req.body(&mut out) { Ok(1) => if out[0] != b'a' { return 210; }, _ => return 211 }
+    0
+}
+
 fn chunks() -> u8 {
+    let result = trailers(b"1 ;part=\"a;b\"\r\na\r\n0;end=true\r\nX-Check: last \t\r\nTrace: ok\r\n\r\n");
+    if result != 0 { return result; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1;foo\n") { return 212; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Name: x\r\n") { return 213; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ncontent-LENGTH: 1\r\n") { return 214; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n") { return 215; }
+    let mut ext = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0;");
+    match ext.push(&[65u8; 4096], 4096) { Err(Status::TooLarge) => {}, _ => return 216 }
+    let mut fields = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX:");
+    match fields.push(&[65u8; 4096], 4096) { Err(Status::TooLarge) => {}, _ => return 217 }
     let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
     let data = b"2\r\nxy\r\n1\r\nz\r\n0\r\n\r\n";
     let mut i = 0usize;

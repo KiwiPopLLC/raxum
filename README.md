@@ -176,9 +176,15 @@ origin-form requests. It permits missing Host for local
 fixtures and rejects duplicate Host, duplicate Content-Length and Expect.
 HTTP/1.1 accepts a single chunked transfer coding without Content-Length.
 Chunks may span reads. Only decoded body bytes are stored. Size lines
-accept 1 to 16 hexadecimal digits followed by CRLF. Chunk extensions,
-trailers and additional transfer codings are rejected. The head and
-decoded body each have a 4,096-byte limit. Responses
+accept 1 to 16 hexadecimal digits. Extensions after a semicolon are
+ignored with a cumulative 4,096-byte limit. Bare LF and control bytes
+other than tabs are rejected in extensions. After completion, use
+`Request::trailer(b"X-Check")` to read a trailer separately from the
+initial headers. Trailer names are case insensitive. Content-Length,
+Transfer-Encoding, Host, Connection and Trailer are rejected as trailers.
+Additional transfer codings are unsupported. The head, decoded body
+and trailer lines each have a 4,096-byte limit and share 8,192 bytes
+of storage. Responses
 fit 2,048 bytes including headers. Streaming bodies, TLS, HTTP/2,
 WebSockets, async middleware and automatic handler argument extraction remain open.
 

@@ -1,4 +1,4 @@
-//! One HTTP/1.x request per connection. Only explicit-length bodies are accepted.
+//! Incremental HTTP/1.x requests with fixed-length and chunked bodies.
 use crate::extract::Param;
 
 #[derive(Drop)]
@@ -23,13 +23,17 @@ impl Method {
 }
 
 #[derive(Drop)]
-enum Chunk { Size(usize, usize), SizeLf(usize), Data(usize), DataCr, DataLf, EndCr, EndLf }
+enum Chunk {
+    Size(usize, usize), Extension(usize, bool), SizeLf(usize),
+    Data(usize), DataCr, DataLf, TrailerStart, Trailer(usize), TrailerLf(usize), EndLf,
+}
 
 #[derive(Drop)]
 pub struct Request {
     persistent: bool,
     chunked: bool,
     chunk: Chunk,
+    extensions: usize,
     pub(crate) bytes: [u8; 8192],
     used: usize,
     pub(crate) start: usize,
@@ -70,7 +74,7 @@ struct Header { colon: usize, start: usize, end: usize, next: usize }
 impl Request {
     pub fn new() -> Request {
         Request {
-            persistent: false, chunked: false, chunk: Chunk::Size(0, 0),
+            persistent: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, method: Method::OTHER, complete: false, failed: false,
         }
@@ -135,22 +139,22 @@ impl Request {
         true
     }
 
-    fn header_at(&self, from: usize) -> Result<Header, Status> {
+    fn header_at(&self, from: usize, limit: usize) -> Result<Header, Status> {
         let mut i = from;
-        while i < self.head && token(self.bytes[i]) { i += 1; }
-        if i == from || i >= self.head || self.bytes[i] != 58 { return Err(Status::BadRequest); }
+        while i < limit && token(self.bytes[i]) { i += 1; }
+        if i == from || i >= limit || self.bytes[i] != 58 { return Err(Status::BadRequest); }
         let colon = i;
         i += 1;
-        while i < self.head && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
+        while i < limit && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
         let start = i;
         let mut end = start;
-        while i < self.head && self.bytes[i] != 13 {
+        while i < limit && self.bytes[i] != 13 {
             let b = self.bytes[i];
             if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
             i += 1;
             if b != 32 && b != 9 { end = i; }
         }
-        if i + 1 >= self.head || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
+        if i + 1 >= limit || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
         Ok(Header { colon, start, end, next: i + 2 })
     }
 
@@ -190,7 +194,7 @@ impl Request {
         let mut host = false;
         let mut content_type = false;
         while i < self.head - 2 {
-            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+            let h = match self.header_at(i, self.head) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, b"Content-Length") {
                 if length || self.chunked || h.start == h.end { return Err(Status::BadRequest); }
                 length = true;
@@ -241,9 +245,18 @@ impl Request {
 
     pub fn header<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
         if !self.complete { return Err(Status::BadRequest); }
-        let mut i = self.headers;
-        while i < self.head - 2 {
-            let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
+        self.lookup(self.headers, self.head - 2, name)
+    }
+
+    /// Trailers never participate in routing or request header lookup.
+    pub fn trailer<const N: usize>(&self, name: &[u8; N]) -> Result<Param, Status> {
+        if !self.complete { return Err(Status::BadRequest); }
+        self.lookup(self.head + self.body_len, self.used, name)
+    }
+
+    fn lookup<const N: usize>(&self, mut i: usize, limit: usize, name: &[u8; N]) -> Result<Param, Status> {
+        while i < limit {
+            let h = match self.header_at(i, limit) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, name) {
                 return Param::raw(&self.bytes, h.start, h.end);
             }
@@ -262,12 +275,25 @@ impl Request {
 }
 
 impl Request {
-    // Retain only payload bytes. Size lines have at most 16 hex digits.
+    fn trailer_byte(&mut self, b: u8) -> Result<(), Status> {
+        if self.used == 8192 || self.used - self.head - self.body_len >= 4096 {
+            return Err(Status::TooLarge);
+        }
+        self.bytes[self.used] = b;
+        self.used += 1;
+        Ok(())
+    }
+
+    // Decode in place. Trailer fields follow the decoded body in storage.
     fn consume_chunk(&mut self, b: u8) -> Result<(), Status> {
         self.chunk = match self.chunk {
             Chunk::Size(n, digits) => {
                 if b == 13 && digits != 0 {
                     Chunk::SizeLf(n)
+                } else if digits != 0 && (b == 59 || b == 32 || b == 9) {
+                    if self.extensions == 4096 { return Err(Status::TooLarge); }
+                    self.extensions += 1;
+                    Chunk::Extension(n, b == 59)
                 } else {
                     if digits == 16 { return Err(Status::BadRequest); }
                     let c = lower(b);
@@ -280,9 +306,19 @@ impl Request {
                     Chunk::Size(size, digits + 1)
                 }
             }
+            Chunk::Extension(n, started) => {
+                if b == 13 { Chunk::SizeLf(n) }
+                else {
+                    if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
+                    if !started && b != 59 && b != 32 && b != 9 { return Err(Status::BadRequest); }
+                    if self.extensions == 4096 { return Err(Status::TooLarge); }
+                    self.extensions += 1;
+                    Chunk::Extension(n, started || b == 59)
+                }
+            }
             Chunk::SizeLf(n) => {
                 if b != 10 { return Err(Status::BadRequest); }
-                if n == 0 { Chunk::EndCr } else { Chunk::Data(n) }
+                if n == 0 { Chunk::TrailerStart } else { Chunk::Data(n) }
             }
             Chunk::Data(n) => {
                 if self.used >= 8192 { return Err(Status::PayloadTooLarge); }
@@ -299,9 +335,32 @@ impl Request {
                 if b != 10 { return Err(Status::BadRequest); }
                 Chunk::Size(0, 0)
             }
-            Chunk::EndCr => {
-                if b != 13 { return Err(Status::BadRequest); }
-                Chunk::EndLf
+            Chunk::TrailerStart => {
+                if b == 13 { Chunk::EndLf }
+                else {
+                    if !token(b) { return Err(Status::BadRequest); }
+                    let start = self.used;
+                    if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                    Chunk::Trailer(start)
+                }
+            }
+            Chunk::Trailer(start) => {
+                if b == 10 { return Err(Status::BadRequest); }
+                if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                if b == 13 { Chunk::TrailerLf(start) } else { Chunk::Trailer(start) }
+            }
+            Chunk::TrailerLf(start) => {
+                if b != 10 { return Err(Status::BadRequest); }
+                if let Err(e) = self.trailer_byte(b) { return Err(e); }
+                let h = match self.header_at(start, self.used) { Ok(h) => h, Err(e) => return Err(e) };
+                if same(&self.bytes, start, h.colon, b"Content-Length")
+                    || same(&self.bytes, start, h.colon, b"Transfer-Encoding")
+                    || same(&self.bytes, start, h.colon, b"Host")
+                    || same(&self.bytes, start, h.colon, b"Connection")
+                    || same(&self.bytes, start, h.colon, b"Trailer") {
+                    return Err(Status::BadRequest);
+                }
+                Chunk::TrailerStart
             }
             Chunk::EndLf => {
                 if b != 10 { return Err(Status::BadRequest); }
