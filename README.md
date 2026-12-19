@@ -483,8 +483,13 @@ bytes. Use `/empty` for an empty response or `/fail` to interrupt the
 transfer after 1,024 bytes.
 
 `raxum_rokio::body::Body::from_stream(source)` accepts a Rokio
-`mpsc::Receiver<Bytes, N>`, a request data stream, or a custom
-`body::TryStream`. Its async `try_next` returns `Result<Option<Bytes>, Error>`.
+`mpsc::Receiver<Bytes, N>`, `mpsc::UnboundedReceiver<Bytes>`, a request
+data stream, or a custom `body::TryStream`. Use a bounded channel to
+apply backpressure to a producer. An unbounded producer can queue frames
+until memory runs out. Dropping either body closes its receiver and
+rejects subsequent sends.
+
+The async `TryStream::try_next` returns `Result<Option<Bytes>, Error>`.
 Each frame has a 1,024-byte buffer and a valid prefix length. A larger
 length fails with `Error::Io(-22)`. There is no total response limit.
 Use `into_data_stream().next().await` to pull individual frames or

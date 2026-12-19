@@ -145,6 +145,16 @@ impl<'a, const N: usize> TryStream for rokio::sync::mpsc::Receiver<'a, Bytes, N>
     }
 }
 
+impl TryStream for rokio::sync::mpsc::UnboundedReceiver<Bytes> {
+    async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
+        match self.recv().await {
+            Ok(data) => Ok(Some(data)),
+            Err(rokio::sync::mpsc::error::RecvError::Disconnected) => Ok(None),
+            Err(rokio::sync::mpsc::error::RecvError::Io(e)) => Err(Error::Io(e)),
+        }
+    }
+}
+
 impl<S: TryStream + Drop> TryStream for StreamBody<S> {
     async fn try_next(&mut self) -> Result<core::Option<Bytes>, Error> {
         if self.done { return Ok(None); }

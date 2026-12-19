@@ -148,7 +148,38 @@ use raxum_rokio::body::{Body, Bytes};
 use rokio::sync::mpsc;
 fn release<T: Drop>(_item: T) {}
 
+async fn unbounded_download() -> u8 {
+    let (tx, rx) = match mpsc::unbounded_channel::<Bytes>() { Ok(v) => v, _ => return 81 };
+    let mut stream = Body::from_stream(rx).into_data_stream();
+    if let Ok(_) = rokio::time::timeout(1, stream.next()).await { return 82; }
+    let mut frame = Bytes { bytes: [0u8; 1024], len: 2 };
+    frame.bytes[1] = 255;
+    let mut i = 0usize;
+    while i < 97 {
+        frame.bytes[0] = i as u8;
+        if let Err(_) = tx.send(frame) { return 83; }
+        i += 1;
+    }
+    release(tx);
+    let mut out = [0u8; 194];
+    match to_bytes(stream, 194, &mut out).await { Ok(194) => {}, _ => return 84 }
+    i = 0;
+    while i < 97 {
+        if out[2 * i] != i as u8 || out[2 * i + 1] != 255 { return 85; }
+        i += 1;
+    }
+    let (tx, rx) = match mpsc::unbounded_channel::<Bytes>() { Ok(v) => v, _ => return 86 };
+    if let Err(_) = tx.send(frame) { return 87; }
+    match to_bytes(Body::from_stream(rx), 1, &mut out).await {
+        Err(Error::Http(Status::PayloadTooLarge)) => {}, _ => return 88,
+    }
+    if !tx.is_closed() { return 89; }
+    0
+}
+
 async fn download() -> u8 {
+    let code = unbounded_download().await;
+    if code != 0 { return code; }
     let (tx, rx) = match mpsc::owned_channel::<Bytes, 2>() { Ok(v) => v, _ => return 60 };
     let mut stream = Body::from_stream(rx).into_data_stream();
     if let Ok(_) = rokio::time::timeout(1, stream.next()).await { return 61; }
