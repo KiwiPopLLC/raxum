@@ -5,7 +5,7 @@ use raxum::{Request, Response, Status};
 use raxum::extract::{FromRequest, FromRequestParts, Raw};
 use raxum::response::IntoResponse;
 use raxum::http::Method;
-use ravel::{Decimal, Deserialize, Deserializer, Document, Error, Kind, Serialize, Serializer, Text, ValueRef};
+use ravel::{Decimal, Deserialize, Deserializer, DeserializerExt, Document, Error, Kind, Serialize, Serializer, Text, ValueRef};
 
 #[derive(Drop)]
 pub struct Query<T>(pub T);
