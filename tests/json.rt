@@ -265,7 +265,21 @@ fn text<const N: usize>(v: &ravel::Text, expected: &[u8; N]) -> bool {
     match ravel::Text::from_bytes(expected, N) { Ok(t) => t.same(v), _ => false }
 }
 
+ravel::record! {
+    struct PageCaptures(u8, #[ravel(skip = 0)] u8, #[ravel(default = 0)] u8);
+}
+
 fn paths() -> u8 {
+    let page: Result<PageCaptures, Status> = capture(b"/b/{p}/{q}", b"GET /b/4/5 HTTP/1.1\r\n\r\n");
+    match page { Ok(PageCaptures(4, 0, 5)) => {}, _ => return 123 }
+    let short: Result<PageCaptures, Status> = capture(b"/a/{p}", b"GET /a/4 HTTP/1.1\r\n\r\n");
+    match short { Err(Status::Internal) => {}, _ => return 124 }
+    let invalid: Result<PageCaptures, Status> = capture(b"/b/{p}/{q}", b"GET /b/4/x HTTP/1.1\r\n\r\n");
+    match invalid { Err(Status::BadRequest) => {}, _ => return 125 }
+    let long: Result<PageCaptures, Status> = capture(b"/c/{p}/{q}/{r}", b"GET /c/4/5/6 HTTP/1.1\r\n\r\n");
+    match long { Err(Status::Internal) => {}, _ => return 126 }
+    let both: Result<PageCaptures, Status> = capture(b"/a/{p}", b"GET /a/x HTTP/1.1\r\n\r\n");
+    match both { Err(Status::Internal) => {}, _ => return 127 }
     let photo: Result<Pair, Status> = capture(b"/p{page}/img-{name}.png", b"GET /p007/img-a%2Fb.png HTTP/1.1\r\n\r\n");
     match photo { Ok(p) => if p.page != 7 || !text(&p.name, b"a/b") { return 121; }, _ => return 122 }
     let a: Result<Pair, Status> = capture(b"/a/{page}/{name}", b"GET /a/007/a+b%2Fc HTTP/1.1\r\n\r\n");

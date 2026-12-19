@@ -427,7 +427,11 @@ a plus and invalid percent escapes stay literal. The older single-name
 `matched.path` helper retains its strict percent checks.
 
 Typed extraction rejects invalid UTF-8 and invalid values with 400.
-A scalar or tuple with the wrong capture count yields 500. The adapter
+A scalar, tuple or tuple struct with the wrong capture count yields 500.
+Tuple structs count fields read from the path before decoding values.
+A skipped field consumes no capture. A defaulted field still requires
+one capture, as in Axum. This uses Ravel’s `check_tuple_struct_len` hook.
+The adapter
 uses up to 128 decoded bytes per capture and a 4096-byte document.
 See [path tests](tests/json.rt).
 

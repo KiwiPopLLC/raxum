@@ -141,6 +141,10 @@ impl<'a> Deserializer for Field<'a> {
     fn tuple_len(&self) -> Result<usize, Error> {
         if self.1 && self.0.is_object() { Ok(self.0.len()) } else { Err(Error::TypeMismatch) }
     }
+    fn check_tuple_struct_len(&self, expected: usize) -> Result<(), Error> {
+        if self.1 && self.0.is_object() && self.0.len() != expected { return Err(Error::Index); }
+        Ok(())
+    }
     fn get_index(&self, i: usize) -> Result<Self, Error> {
         if !self.1 { return Err(Error::TypeMismatch); }
         match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, true)), Err(e) => Err(e) }
