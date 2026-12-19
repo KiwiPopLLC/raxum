@@ -39,8 +39,8 @@ See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.
   The handshake requires a canonical 16-byte nonce in base64 and rejects
   duplicate keys, versions and upgrade headers. Axum accepts arbitrary
   key bytes. Framing failures terminate the stream without a close reply.
-* JSON rejections expose a status and reusable body text. Codec messages
-  can differ from Axum's Serde paths and line numbers. Typed form and
+* JSON syntax rejections include a diagnostic, line and byte column.
+  Field paths are omitted and schema errors use shorter messages. Typed form and
   query extraction are limited to the documented flat data shapes.
 
 ## Reproducing the checks

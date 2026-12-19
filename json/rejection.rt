@@ -64,15 +64,21 @@ impl JsonRejection {
             }
             JsonRejection::JsonSyntaxError(e) => {
                 out.push(b"Failed to parse the request body as JSON: ");
-                match &e.kind {
-                    Kind::UnexpectedEnd => out.push(b"unexpected end of input"),
-                    Kind::InvalidUtf8 => out.push(b"invalid UTF-8"),
-                    Kind::Escape => out.push(b"invalid escape"),
-                    Kind::Number => out.push(b"invalid number"),
-                    _ => out.push(b"invalid syntax"),
+                let message = e.message();
+                let mut i = 0usize;
+                while i < message.len {
+                    out.push(&[message.bytes[i]]);
+                    i += 1;
                 }
-                out.push(b" at byte ");
-                out.decimal(e.offset);
+                if e.line() != 0 {
+                    out.push(b" at line ");
+                    out.decimal(e.line());
+                    out.push(b" column ");
+                    out.decimal(e.column());
+                } else {
+                    out.push(b" at byte ");
+                    out.decimal(e.offset);
+                }
             }
         }
         out

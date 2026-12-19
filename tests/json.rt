@@ -484,7 +484,9 @@ fn rejections() -> u8 {
     // The original cause is still available after rendering.
     match e { JsonRejection::JsonDataError(e) => if !e.is_data() { return 186; }, _ => return 187 }
     let malformed = Json::<Input>::from_bytes(b"{", 1, &mut doc).into_response();
-    if !tail(&malformed, b"\r\n\r\nFailed to parse the request body as JSON: unexpected end of input at byte 1") { return 188; }
+    if !tail(&malformed, b"\r\n\r\nFailed to parse the request body as JSON: EOF while parsing an object at line 1 column 1") { return 188; }
+    let trailing = Json::<Input>::from_bytes(b"{\n  \"id\":7,\n}", 13, &mut doc).into_response();
+    if !tail(&trailing, b"\r\n\r\nFailed to parse the request body as JSON: trailing comma at line 3 column 1") { return 194; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: Application/Vnd.Api+JSON ; charset=utf-8\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 415) { return 189; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json; p=\"a; b\"; q=x\r\nContent-Length: 3\r\n\r\n[7]", 200) { return 190; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json; p=\"open\r\n\r\n", 415) { return 191; }

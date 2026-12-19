@@ -238,9 +238,10 @@ fn problem(e: raxum_json::JsonRejection) -> raxum::Response {
 ```
 
 The rejection retains the original codec error for inspection.
-Ravel reports a byte offset for syntax errors and a category for schema
-failures. These messages omit request values, Serde field paths and
-line/column details.
+Syntax responses include the parser message, line and byte column.
+The original zero-based byte offset is still available on the codec error.
+Schema responses report a category. Both omit request values and Serde
+field paths. Use the companion Ravel JSON branch with diagnostic support.
 
 Extraction uses 256 document entries and 4,096 bytes of string storage.
 Exhausting the parser document yields 413. Use `Json::from_bytes` with
