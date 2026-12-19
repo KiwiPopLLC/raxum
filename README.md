@@ -45,8 +45,9 @@ shows the dispatch function with optional JSON.
   the prefix itself. Configure the child with `without_slash_route()`
   (default), `without_root_route()` (slash only),
   `add_slash_handler_to_root_route()` (both), or `route_root(get(id))`
-  (a separate handler for the bare prefix). These builders return a
-  configured Router in place of Axum's separate Nested wrapper.
+  (a separate handler for the bare prefix). Use `route_root_service(call)`
+  for an all-method service on the bare prefix. The child's `/` remains
+  the slash route. These builders return a configured Router in place of Axum's separate Nested wrapper.
 - A child `fallback` handles unmatched descendants and follows the same
   root policy. Prefix captures remain available, with no matched template.
   A more specific path takes precedence. `method_not_allowed_fallback`
@@ -93,8 +94,11 @@ take precedence over the wildcard. A mount consumes three table slots
 and accepts up to 123 prefix bytes and 29 segments. Prefixes cannot
 end in a slash or contain a wildcard.
 
-Use `routes().oneshot(request).await` to get the service response before
-HEAD body suppression. Use `routes().into_service()` with Rokio's server.
+Use `routes().oneshot(request).await` to get the service response.
+For HEAD, direct route and mount services keep the body in `oneshot`.
+Path fallback services suppress it and retain the representation length.
+Use `routes().into_service()` with Rokio's server, which suppresses all
+HEAD bodies on the wire.
 When mixing services with handler IDs, install the async dispatcher with
 `with_state(...).handler(...)`. An ID without a dispatcher returns 500.
 Direct services run inside the configured middleware. A path fallback
@@ -329,7 +333,32 @@ The executable prints its chosen loopback port and serves until stopped.
 
 `Request::original_uri`, `raw_query` and `raw_form` borrow undecoded request bytes. `raw_query` distinguishes absence from a trailing `?`. Forms read the query for GET and HEAD, following [Axum b04b298](https://github.com/tokio-rs/axum/blob/b04b298/axum/src/extract/raw_form.rs). Published Axum 0.8.9 applies this rule only to GET. Other methods require a URL-encoded form body.
 
-`MatchedPath::as_str` returns the matched template as a bounded `Param`, including capture names. A fallback without a template returns `Status::NotFound`.
+`routing::MatchedPath::as_str` returns the matched template as a bounded
+`Param`, including capture names. A fallback without a template returns
+`Status::NotFound`.
+
+### Route metadata on requests
+
+After `Router::recognize_mut`, `Service::call` or `Router::oneshot`
+selects an endpoint, its request supports these `extract_parts` values.
+For a route `/users/{id}` nested at `/org/{tenant}`, the request
+`/org/a%2Fb/users/3?q=x` produces the following values.
+
+| Extractor | Access | Value |
+| --- | --- | --- |
+| `extract::OriginalUri` | `.0` | `/org/a%2Fb/users/3?q=x` |
+| `http::Uri` | `.0` | `/users/3?q=x` |
+| `extract::MatchedPath` | `.as_str()` | `/org/{tenant}/users/{id}` |
+| `extract::NestedPath` | `.as_str()` | `/org/{tenant}` |
+
+`Request::uri()` also returns the current URI. Both URI views borrow
+the request. The template extractors own their 128-byte values. A missing
+required template rejects with `Status::Internal`. Path fallbacks lack a
+matched template, and only nested endpoints have a mount template.
+Outer middleware sees the original URI and the matched path before mount
+stripping. Read-only `recognize` leaves the request unchanged. Use the
+returned `routing::MatchedPath` directly in that case. See the
+[metadata tests](tests/metadata.rt) and [service checks](integration/services.rt).
 
 ### Request extractors
 

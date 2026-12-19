@@ -1,3 +1,4 @@
+mod metadata;
 mod ws;
 mod stream;
 mod partial;
@@ -26,6 +27,7 @@ fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
 }
 
 fn main() -> u8 {
+    let meta = metadata::run(); if meta != 0 { return meta; }
     let ws_code = ws::run(); if ws_code != 0 { return ws_code; }
     let code = partial::run(); if code != 0 { return code; }
     let streaming = stream::run(); if streaming != 0 { return streaming; }

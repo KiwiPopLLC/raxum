@@ -106,6 +106,7 @@ fn invalid() -> u8 {
 }
 
 pub async fn run() -> u8 {
+    let routes = explicit_root().await; if routes != 0 { return routes; }
     let n = paths(); if n != 0 { return n; }
     let n = invalid(); if n != 0 { return n; }
     let app = Router::new().nest_service(b"/api", echo).route_service(b"/api/outer", outer);
@@ -119,5 +120,49 @@ pub async fn run() -> u8 {
     if status(mixed.call(request(b"GET /id HTTP/1.1\r\n\r\n")).await) != 200 { return 136; }
     if status(mixed.call(request(b"POST /id HTTP/1.1\r\n\r\n")).await) != 405 { return 137; }
     if status(mixed.call(request(b"GET /miss HTTP/1.1\r\n\r\n")).await) != 200 { return 138; }
+    0
+}
+
+fn before_mount(req: &raxum::Request) -> Result<(), Response> {
+    if let Ok(path) = req.extract_parts::<raxum::extract::MatchedPath>() {
+        if path.as_str().is(b"/api/{id}/x") {
+            if let Ok(uri) = req.uri() {
+                if uri.0.is(b"/api/a%2Fb/x?q") {
+                    if let Err(_) = req.extract_parts::<raxum::extract::NestedPath>() { return Ok(()); }
+                }
+            }
+        }
+    }
+    Err(Response::error(Status::Internal))
+}
+
+async fn inside(app: Router, req: raxum::Request, _state: ()) -> Response {
+    if let Err(e) = app.recognize(&req) { return Response::error(e); }
+    rokio::task::yield_now().await;
+    let uri = match req.uri() { Ok(v) => v, Err(e) => return Response::error(e) };
+    let path = match req.extract_parts::<raxum::extract::NestedPath>() {
+        Ok(p) => p, Err(e) => return Response::error(e),
+    };
+    if uri.0.is(b"/x?q") && path.as_str().is(b"/api/{id}") { return Response::text(b"ok", 2); }
+    Response::error(Status::Internal)
+}
+
+async fn explicit_root() -> u8 {
+    let child = Router::new().route_service(b"/", outer).fallback_service(outer).route_root_service(echo);
+    let table = Router::new().nest(b"/api/{id}", child).fallback_service(outer);
+    if !check(&table, b"PATCH /api/x?q HTTP/1.1\r\n\r\n", b"/?q|/api/x?q|/api/{id}|/api/{id}") { return 139; }
+    if !check(&table, b"GET /api/x/ HTTP/1.1\r\n\r\n", b"outer") { return 140; }
+    // A direct service retains its body in oneshot. Path fallbacks suppress it.
+    let direct = table.oneshot(request(b"HEAD /api/x HTTP/1.1\r\n\r\n")).await;
+    if direct.len == 0 || direct.bytes[direct.len - 1] != b'}' || status(direct) != 200 { return 141; }
+    let inner = table.oneshot(request(b"HEAD /api/x/y HTTP/1.1\r\n\r\n")).await;
+    if inner.len == 0 || inner.bytes[inner.len - 1] != 10 || status(inner) != 200 { return 142; }
+    let miss = table.oneshot(request(b"HEAD /miss HTTP/1.1\r\n\r\n")).await;
+    if miss.len == 0 || miss.bytes[miss.len - 1] != 10 || status(miss) != 200 { return 143; }
+
+    let service = Router::new().nest(b"/api/{id}", Router::new().route(b"/x", get(1)))
+        .with_state(()).handler(inside).layer(from_fn(before_mount));
+    if status(service.call(request(b"GET /api/a%2Fb/x?q HTTP/1.1\r\n\r\n")).await) != 200 { return 144; }
+    if status(service.call(request(b"POST /api/a%2Fb/x?q HTTP/1.1\r\n\r\n")).await) != 405 { return 145; }
     0
 }

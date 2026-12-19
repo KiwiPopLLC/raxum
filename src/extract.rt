@@ -345,3 +345,32 @@ pub use multipart::Multipart;
 
 pub mod ws;
 pub use ws::WebSocketUpgrade;
+
+impl<'a> FromRequestParts<'a> for crate::http::Uri<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> { req.uri() }
+}
+
+// Copy just the requested template. Missing route metadata is a server
+// configuration error for a required extractor, including on a fallback.
+macro_rules! route_path {
+    ($name:ident, $len:ident) => {
+        #[derive(Drop)]
+        pub struct $name(Param);
+        impl $name {
+            pub fn as_str(&self) -> &Param { &self.0 }
+        }
+        impl<'a> FromRequestParts<'a> for $name {
+            type Rejection = Status;
+            fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+                if req.route.$len == 0 { return Err(Status::Internal); }
+                match Param::raw(&req.route.pattern, 0, req.route.$len) {
+                    Ok(p) => Ok($name(p)), Err(e) => Err(e),
+                }
+            }
+        }
+    };
+}
+
+route_path!(MatchedPath, matched);
+route_path!(NestedPath, nested);

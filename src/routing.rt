@@ -69,15 +69,6 @@ impl MethodRouter {
         self
     }
 
-    fn limited(&self) -> bool {
-        let mut i = 0usize;
-        while i < 11 {
-            if self.limits[i] != 0 { return true; }
-            i += 1;
-        }
-        false
-    }
-
     fn select(&self, method: u8) -> Result<usize, Status> {
         let i = method as usize;
         if self.mask & (1u16 << i) != 0 { return Ok(i); }
@@ -296,6 +287,20 @@ impl Route {
         other.scoped && !self.scoped
     }
 
+    fn uri_start(&self, req: &Request) -> usize {
+        let mut pos = req.start;
+        let mut i = 0usize;
+        while i < self.nested {
+            i = segment(&self.pattern, i + 1, self.nested);
+            pos = segment(&req.bytes, pos + 1, req.end);
+        }
+        pos
+    }
+
+    fn matched_len(&self) -> usize {
+        if self.scoped || self.hidden_tail { 0 } else { self.len }
+    }
+
     fn accepts(&self, req: &Request) -> bool {
         let mut j = req.start + 1;
         let mut i = 0usize;
@@ -330,19 +335,15 @@ impl<'a> MatchedPath<'a> {
 
     /// URI presented to the inner endpoint, preserving escapes and query.
     pub fn uri(&self) -> crate::extract::Raw<'a> {
-        let mut pos = self.request.start;
-        let mut i = 0usize;
-        while i < self.route.nested {
-            i = segment(&self.route.pattern, i + 1, self.route.nested);
-            pos = segment(&self.request.bytes, pos + 1, self.request.end);
-        }
-        crate::extract::Raw::uri(self.request, pos)
+        crate::extract::Raw::uri(self.request, self.route.uri_start(self.request))
     }
 
     pub fn nested_path(&self) -> Result<Param, Status> {
         if self.route.nested == 0 { return Err(Status::NotFound); }
         Param::raw(&self.route.pattern, 0, self.route.nested)
     }
+
+    pub(crate) fn is_path_fallback(&self) -> bool { self.route.scoped || self.route.len == 0 }
 
     pub fn is_service(&self) -> bool {
         match self.route.endpoint { Endpoint::Service(_) => true, _ => false }
@@ -357,7 +358,7 @@ impl<'a> MatchedPath<'a> {
 
     /// Return the route template before substituting captured values.
     pub fn as_str(&self) -> Result<Param, Status> {
-        if self.route.scoped || self.route.hidden_tail || self.route.len == 0 { return Err(Status::NotFound); }
+        if self.route.matched_len() == 0 { return Err(Status::NotFound); }
         Param::raw(&self.route.pattern, 0, self.route.len)
     }
 
@@ -378,20 +379,20 @@ pub enum RouteError { InvalidPattern, Conflict, Capacity }
 #[derive(Copy, Drop)]
 pub struct Router {
     routes: [Route; 16],
-    dispatch: bool,
     len: usize,
     fallback: Route,
     keep_root: bool,
     keep_slash: bool,
     root: MethodRouter,
+    root_endpoint: Endpoint,
     failed: bool,
     error: RouteError,
 }
 
 impl Router {
     pub fn new() -> Router {
-        Router { routes: [empty(); 16], dispatch: false, len: 0, fallback: empty(),
-                 keep_root: true, keep_slash: false, root: MethodRouter::new(),
+        Router { routes: [empty(); 16], len: 0, fallback: empty(),
+                 keep_root: true, keep_slash: false, root: MethodRouter::new(), root_endpoint: Endpoint::Handler,
                  failed: false, error: RouteError::InvalidPattern }
     }
 
@@ -409,17 +410,12 @@ impl Router {
             i += 1;
         }
         self.root = self.root.layer(limit);
-        self.dispatch = true;
         self
     }
 
     pub fn has_routes(&self) -> bool { self.len != 0 }
 
     pub(crate) fn direct_response(&self, req: &mut Request) -> core::Option<crate::Response> {
-        // A plain table of handler IDs lets the handler do the only lookup.
-        if !self.dispatch && !self.fallback.methods.limited() {
-            if let Endpoint::Handler = self.fallback.endpoint { return core::Option::None; }
-        }
         match self.recognize_mut(req) {
             Ok(route) => route.call_service(),
             Err(_) => core::Option::None,
@@ -430,17 +426,18 @@ impl Router {
         self.has_routes() || self.fallback.methods.mask != 0
     }
 
-    // Middleware sees path matches before method selection. An explicit
-    // fallback is an endpoint, while the default 404 is outside route layers.
-    pub(crate) fn matches_path(&self, req: &Request) -> bool {
-        if !req.complete || self.failed { return false; }
-        if self.fallback.methods.mask != 0 { return true; }
-        let mut i = 0usize;
-        while i < self.len {
-            if self.routes[i].accepts(req) { return true; }
-            i += 1;
+    // Outer middleware runs after path matching but before mount
+    // stripping. A 405 still has a matched template, unlike a default 404.
+    pub(crate) fn prepare(&self, req: &mut Request) -> bool {
+        req.route = RouteInfo::empty();
+        match self.find_route(req) {
+            Ok(route) => {
+                req.route.pattern = route.pattern;
+                req.route.matched = route.matched_len();
+                true
+            }
+            Err(_) => false,
         }
-        false
     }
 
     pub fn validate(&self) -> Result<(), RouteError> {
@@ -453,7 +450,6 @@ impl Router {
 
     fn insert(&mut self, mut route: Route) {
         if self.failed { return; }
-        if route.methods.limited() { self.dispatch = true; }
         if !route.compile() { self.fail(RouteError::InvalidPattern); return; }
         let mut i = 0usize;
         while i < self.len {
@@ -473,7 +469,6 @@ impl Router {
             i += 1;
         }
         if self.len == 16 { self.fail(RouteError::Capacity); return; }
-        if let Endpoint::Service(_) = route.endpoint { self.dispatch = true; }
         self.routes[self.len] = route;
         self.len += 1;
     }
@@ -539,6 +534,7 @@ impl Router {
         self.keep_root = true;
         self.keep_slash = false;
         self.root = MethodRouter::new();
+        self.root_endpoint = Endpoint::Handler;
         self
     }
 
@@ -546,6 +542,7 @@ impl Router {
         self.keep_root = false;
         self.keep_slash = true;
         self.root = MethodRouter::new();
+        self.root_endpoint = Endpoint::Handler;
         self
     }
 
@@ -553,6 +550,7 @@ impl Router {
         self.keep_root = true;
         self.keep_slash = true;
         self.root = MethodRouter::new();
+        self.root_endpoint = Endpoint::Handler;
         self
     }
 
@@ -560,6 +558,14 @@ impl Router {
         let mut nested = self.without_root_route();
         if methods.mask == 0 || methods.conflict { nested.fail(RouteError::InvalidPattern); }
         nested.root = methods;
+        nested
+    }
+
+    /// Reserve the bare mount for this service and keep the child's
+    /// slash route separate. The service owns every method at the root.
+    pub fn route_root_service(self, call: ServiceFn) -> Router {
+        let mut nested = self.route_root(any(0));
+        nested.root_endpoint = Endpoint::Service(call);
         nested
     }
 
@@ -618,6 +624,7 @@ impl Router {
             let mut explicit = base;
             explicit.scoped = false;
             explicit.methods = other.root;
+            explicit.endpoint = other.root_endpoint;
             self.insert(explicit);
         }
         let mut i = 0usize;
@@ -659,14 +666,27 @@ impl Router {
     }
 
     pub fn recognize_mut<'a>(&'a self, req: &'a mut Request) -> Result<MatchedPath<'a>, Status> {
+        req.route = RouteInfo::empty();
         req.body_limit = 4096;
         let (route, index) = match self.resolve(req) { Ok(v) => v, Err(e) => return Err(e) };
+        req.route = RouteInfo {
+            pattern: route.pattern, matched: route.matched_len(), nested: route.nested,
+            start: route.uri_start(req),
+        };
         let limit = route.methods.limits[index];
         if limit != 0 { req.body_limit = limit as usize - 1; }
         Ok(MatchedPath { handler: route.methods.handlers[index], route, request: req })
     }
 
     fn resolve<'a>(&'a self, req: &Request) -> Result<(&'a Route, usize), Status> {
+        let route = match self.find_route(req) { Ok(route) => route, Err(e) => return Err(e) };
+        match route.methods.select(req.method()) {
+            Ok(index) => Ok((route, index)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn find_route(&self, req: &Request) -> Result<&Route, Status> {
         if self.failed { return Err(Status::Internal); }
         if !req.complete { return Err(Status::BadRequest); }
         let mut idx = self.len;
@@ -679,14 +699,24 @@ impl Router {
         }
         if idx == self.len {
             if self.fallback.methods.mask == 0 { return Err(Status::NotFound); }
-            return Ok((&self.fallback, 8));
+            return Ok(&self.fallback);
         }
-        let route = &self.routes[idx];
-        match route.methods.select(req.method()) {
-            Ok(index) => Ok((route, index)),
-            Err(e) => Err(e),
-        }
+        Ok(&self.routes[idx])
     }
+}
+
+// Request-owned metadata survives moves into async handlers without
+// borrowing the router or consuming user extension slots.
+#[derive(Drop)]
+pub(crate) struct RouteInfo {
+    pub(crate) pattern: [u8; 128],
+    pub(crate) matched: usize,
+    pub(crate) nested: usize,
+    pub(crate) start: usize,
+}
+
+impl RouteInfo {
+    pub(crate) fn empty() -> Self { Self { pattern: [0u8; 128], matched: 0, nested: 0, start: 0 } }
 }
 
 /// Ordered route captures. Split first so that %2F remains part of its

@@ -46,6 +46,7 @@ enum Chunk {
 #[derive(Drop)]
 pub struct Request {
     values: Extensions,
+    pub(crate) route: crate::routing::RouteInfo,
     persistent: bool,
     send_continue: bool,
     chunked: bool,
@@ -94,7 +95,7 @@ impl Request {
     pub fn extensions_mut(&mut self) -> &mut Extensions { &mut self.values }
     pub fn new() -> Request {
         Request {
-            values: Extensions::new(),
+            values: Extensions::new(), route: crate::routing::RouteInfo::empty(),
             persistent: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, body_limit: 4096, method: Method::OTHER, complete: false, failed: false,
@@ -438,4 +439,16 @@ fn parse_header<const N: usize>(bytes: &[u8; N], from: usize, limit: usize) -> R
     }
     if i + 1 >= limit || bytes[i + 1] != 10 { return Err(Status::BadRequest); }
     Ok(Header { colon, start, end, next: i + 2 })
+}
+
+/// The request target relative to the innermost matched mount.
+#[derive(Drop)]
+pub struct Uri<'a>(pub crate::extract::Raw<'a>);
+
+impl Request {
+    pub fn uri(&self) -> Result<Uri<'_>, Status> {
+        if !self.is_complete() { return Err(Status::BadRequest); }
+        let start = if self.route.nested == 0 { self.start } else { self.route.start };
+        Ok(Uri(crate::extract::Raw::uri(self, start)))
+    }
 }

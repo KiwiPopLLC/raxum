@@ -1,0 +1,57 @@
+use raxum::{Router, Request, Response, Status};
+use raxum::extract::{MatchedPath, NestedPath, OriginalUri};
+use raxum::http::Uri;
+use raxum::routing::{get, RouteError};
+use super::request;
+
+fn root(_: &raxum::routing::MatchedPath<'_>) -> Response { Response::text(b"root", 4) }
+
+fn uri<const N: usize>(r: &Request, expected: &[u8; N]) -> bool {
+    match r.extract_parts::<Uri<'_>>() { Ok(u) => u.0.is(expected), Err(_) => false }
+}
+
+fn missing(r: &Request) -> bool {
+    if let Ok(_) = r.extract_parts::<MatchedPath>() { return false; }
+    match r.extract_parts::<NestedPath>() { Err(Status::Internal) => true, _ => false }
+}
+
+pub fn run() -> u8 {
+    let inner = Router::new().route(b"/", get(1)).route(b"/users/{id}", get(2))
+        .fallback(3).route_root_service(root);
+    let api = Router::new().nest(b"/v{version}", inner);
+    let table = Router::new().nest(b"/org/{tenant}", api);
+    if let Err(_) = table.validate() { return 1; }
+    let mut req = request(b"GET /org/a%2Fb/v2/users/3?q=x%20y HTTP/1.1\r\n\r\n");
+    if !missing(&req) || !uri(&req, b"/org/a%2Fb/v2/users/3?q=x%20y") { return 2; }
+    if let Err(_) = table.recognize(&req) { return 3; }
+    if !missing(&req) { return 4; }
+    let m = match table.recognize_mut(&mut req) { Ok(v) => v, _ => return 5 };
+    if m.handler != 2 || !uri(m.request(), b"/users/3?q=x%20y") { return 6; }
+    match m.path(b"tenant") { Ok(v) => if !v.is(b"a/b") { return 7; }, _ => return 8 }
+    match req.extract_parts::<OriginalUri<'_>>() {
+        Ok(v) => if !v.0.is(b"/org/a%2Fb/v2/users/3?q=x%20y") { return 9; }, _ => return 10,
+    }
+    let template = match req.extract_parts::<MatchedPath>() { Ok(v) => v, _ => return 11 };
+    let prefix = match req.extract_parts::<NestedPath>() { Ok(v) => v, _ => return 12 };
+    // A failed second match clears the request's previous mount. Extracted
+    // values own their templates and can still be used.
+    match Router::new().recognize_mut(&mut req) { Err(Status::NotFound) => {}, _ => return 13 }
+    if !missing(&req) || !uri(&req, b"/org/a%2Fb/v2/users/3?q=x%20y") { return 14; }
+    if !template.as_str().is(b"/org/{tenant}/v{version}/users/{id}") { return 15; }
+    if !prefix.as_str().is(b"/org/{tenant}/v{version}") { return 16; }
+    let mut bare = request(b"POST /org/x/v3?mode HTTP/1.1\r\n\r\n");
+    match table.recognize_mut(&mut bare) {
+        Ok(v) => if !v.is_service() || !uri(v.request(), b"/?mode") { return 17; }, _ => return 18,
+    }
+    let slash = request(b"GET /org/x/v3/ HTTP/1.1\r\n\r\n");
+    match table.recognize(&slash) { Ok(v) => if v.handler != 1 || v.is_service() { return 19; }, _ => return 20 }
+    let mut miss = request(b"GET /org/x/v3/missing HTTP/1.1\r\n\r\n");
+    match table.recognize_mut(&mut miss) { Ok(v) => if v.handler != 3 { return 21; }, _ => return 22 }
+    if let Ok(_) = miss.extract_parts::<MatchedPath>() { return 23; }
+    match miss.extract_parts::<NestedPath>() {
+        Ok(p) => if !p.as_str().is(b"/org/{tenant}/v{version}") { return 24; }, _ => return 25,
+    }
+    match table.route(b"/org/{tenant}/v{version}", get(4)).validate() {
+        Err(RouteError::Conflict) => 0, _ => 26,
+    }
+}

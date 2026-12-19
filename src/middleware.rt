@@ -86,21 +86,15 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
         if let Err(_) = self.validate() { return Response::error(Status::Internal); }
         let method = request.method();
         let mut i = self.len;
-        let mut matched = false;
-        let mut checked = false;
+        let matched = self.len > 0 && self.router.prepare(&mut request);
         while i > 0 {
             i -= 1;
             let layer = self.layers[i];
-            if layer.routed && !checked {
-                matched = self.router.matches_path(&request);
-                checked = true;
-            }
             if layer.routed && !matched { continue; }
             if let Err(response) = (layer.before)(&request) {
                 return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
             }
             if let Around::Async(around) = layer.around {
-                if !checked { matched = self.router.matches_path(&request); }
                 let response = match Next::new(self, i, matched) {
                     Ok(next) => around(request, next).await,
                     Err(_) => Response::error(Status::Internal),
@@ -188,11 +182,13 @@ impl Router {
     }
 
     pub async fn oneshot(self, mut request: Request) -> Response {
-        // Tower oneshot returns the service response before wire-level
-        // HEAD suppression. The transport-facing Service handles framing.
+        // Axum finalizes HEAD for path fallbacks here. Direct routes
+        // and mounted services defer suppression to the HTTP transport.
         match self.recognize_mut(&mut request) {
             Ok(route) => match route.call_service() {
-                core::Option::Some(response) => response,
+                core::Option::Some(response) => {
+                    if route.is_path_fallback() { response.for_request(route.request()) } else { response }
+                }
                 core::Option::None => Response::error(Status::Internal),
             },
             Err(e) => Response::error(e),

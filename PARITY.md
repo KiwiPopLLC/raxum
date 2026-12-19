@@ -15,6 +15,16 @@ For the common handler workflow, start with [hello](examples/hello/main.rt).
 The optional JSON adapter uses Ravel. The notification example additionally
 requires Rokio Postgres and a trusted disposable database.
 
+## Nested services
+
+Compared 444 requests with Axum's `Router::oneshot` for explicit root
+services, slash routes, captured prefixes, query strings and nested
+fallbacks. All status and body comparisons passed, including HEAD
+suppression on path fallbacks. [Request tests](tests/metadata.rt) check
+template ownership and clearing stale matches. [Service tests](integration/services.rt)
+check URI visibility before and after middleware. Missing metadata uses
+the upstream 500 status with Raxum's shared error representation.
+
 ## WebSocket checks
 
 Compared with [Axum ws](https://github.com/tokio-rs/axum/blob/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/extract/ws.rs)
