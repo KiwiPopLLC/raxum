@@ -330,6 +330,13 @@ fn commands() -> u8 {
         b"{\"type\":\"Nested\",\"op\":\"Manage\",\"action\":\"create_user\",\"userId\":2,\"isAdmin\":null}", 200) { return 141; }
     if !command(b"{\"op\":\"Manage\",\"type\":\"Nested\",\"action\":\"create_user\",\"user_id\":2}", b"", 422) { return 142; }
     if !command(b"{\"op\":\"Manage\",\"type\":\"Nested\",\"action\":\"create_user\",\"userId\":256}", b"", 422) { return 143; }
+    let canonical = b"{\"type\":\"Nested\",\"op\":\"Manage\",\"action\":\"edit\",\"user-id\":2,\"active\":true}";
+    if !command(b"{\"op\":\"Manage\",\"type\":\"Nested\",\"action\":\"set\",\"user-id\":2,\"active\":true}",
+        canonical, 200) { return 144; }
+    if !command(b"{\"op\":\"Manage\",\"type\":\"Nested\",\"action\":\"update\",\"user-id\":2,\"active\":true}",
+        canonical, 200) { return 145; }
+    if !command(b"{\"op\":\"Manage\",\"type\":\"Nested\",\"action\":\"edit_user\",\"user-id\":2,\"active\":true}",
+        b"", 422) { return 146; }
     let failure = Json(Command::Bad(7)).into_response();
     if failure.bytes[9] != 53 || failure.bytes[10] != 48 || failure.bytes[11] != 48 { return 134; }
     0
@@ -377,5 +384,13 @@ fn json_event() -> u8 {
 
 ravel::record! {
     #[ravel(tag = "action", rename_all_fields = "camelCase", rename_all = "snake_case")]
-    enum FieldCommand { CreateUser { user_id: u8, is_admin: core::Option<bool> }, NoOp }
+    enum FieldCommand {
+        CreateUser { user_id: u8, is_admin: core::Option<bool> },
+        NoOp,
+        #[ravel(rename = "edit")]
+        #[ravel(alias = "set")]
+        #[ravel(alias = "update")]
+        #[ravel(rename_all = "kebab-case")]
+        EditUser { user_id: u8, #[ravel(rename = "active")] is_active: bool },
+    }
 }

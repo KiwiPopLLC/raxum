@@ -171,6 +171,9 @@ Encoding or response overflow yields 500.
 The [JSON tests](tests/json.rt) use Ravel's `rename_all_fields` for nested
 tagged commands. A missing required `userId` or an integer outside the
 declared range returns 422. A missing optional `isAdmin` encodes as null.
+With Ravel's enum overrides the same tests accept legacy actions `set`
+and `update`, emit `edit`, and preserve the spelling of `user-id` and
+`active`. The undeclared name `edit_user` returns 422.
 
 ## Limits and tests
 
