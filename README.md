@@ -273,3 +273,24 @@ Ravel records and a typed map for extra fields. They require matching
 Ravel and Ravel JSON checkouts with flatten support. Exceeding the
 destination map's entry limit returns 422, just like an incompatible
 field value. Exceeding the parser document capacity returns 413.
+
+### Response tuples
+
+With `raxum::response::IntoResponse` in scope, use
+`(201u16, [(b"X-Mode", b"echo")], body).into_response()` to set a
+status and headers. The body may itself be a response, a typed JSON
+wrapper or another convertible value. The [hello example](examples/hello/main.rt)
+uses this form for POST requests. A bare status code creates an empty body.
+
+`IntoResponseParts` accepts a status, an array of borrowed header pairs,
+an optional part or unit. A tuple accepts one part before its body or a
+status followed by one part and the body. Nest tuples for additional
+parts. Pairs in one array must have matching byte-array lengths. Header
+names replace previous values case-insensitively. The framing headers
+Content-Length, Transfer-Encoding and Connection stay under builder control.
+
+The wire representation has no Axum response extensions. To keep conversion
+failures visible, an ordinary status tuple preserves all 500 responses,
+including deliberate ones. Use `(ForceStatusCode(202), body)` to override
+that behavior. Selecting 204 or 304 suppresses the body and Content-Length.
+Invalid headers and capacity failures produce a bounded 500 response.

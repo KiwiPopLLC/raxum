@@ -21,6 +21,8 @@ fn interim<const N: usize>(bytes: &[u8; N], expected: bool) -> bool {
 }
 
 fn main() -> u8 {
+    let tuple_rc = tuples();
+    if tuple_rc != 0 { return tuple_rc; }
     if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n", true) { return 211; }
     if !interim(b"POST / HTTP/1.1\r\nExpect: other\r\nContent-Length: 1\r\n\r\n", false) { return 212; }
     if !interim(b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n", false) { return 213; }
@@ -303,5 +305,47 @@ fn persistence() -> u8 {
     if malformed.enable_keep_alive(first.method()) { return 197; }
     let mut empty = Response::builder().status(204).body(b"", 0);
     if !empty.enable_keep_alive(first.method()) { return 198; }
+    0
+}
+
+fn exact<const N: usize>(r: Response, expected: &[u8; N]) -> bool {
+    if r.len != N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if r.bytes[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn tuples() -> u8 {
+    use raxum::response::ForceStatusCode;
+    let html = Html { body: b"abc" };
+    let check = (201u16, [(b"content-type", b"custom")], html).into_response();
+    if !exact(check, b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 3\r\ncontent-type: custom\r\n\r\nabc") {
+        return 231;
+    }
+    let nested = (202u16, Status::BadRequest).into_response();
+    if !exact(nested, b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") { return 232; }
+    let invalid = (201u16, [(b"bad header", b"x")], b"abc").into_response();
+    if invalid.bytes[9] != 53 { return 233; }
+    let bad = (201u16, [(b"Content-Length", b"9")], ()).into_response();
+    if bad.bytes[9] != 53 { return 234; }
+    if !exact((204u16, ()).into_response(), b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n") {
+        return 235;
+    }
+    let forced = (ForceStatusCode(202), Status::Internal).into_response();
+    if forced.bytes[9] != 50 || forced.bytes[11] != 50 { return 236; }
+    let mut r = (201u16, ([(b"x-id", b"a"), (b"X-ID", b"b")], b"hi")).into_response();
+    if !r.enable_keep_alive(raxum::http::Method::GET) { return 237; }
+    if !exact(r, b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nContent-Type: application/octet-stream\r\nX-ID: b\r\n\r\nhi") {
+        return 238;
+    }
+    let too_long = (201u16, [0u8; 2048]).into_response();
+    if too_long.bytes[9] != 53 { return 239; }
+    let original = (204u16,).into_response();
+    if !exact((200u16, original).into_response(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") {
+        return 240;
+    }
     0
 }

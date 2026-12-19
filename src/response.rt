@@ -18,6 +18,21 @@ impl Response {
         if self.len >= 9 && same(&self.bytes, 0, 9, b"HTTP/1.1 ") { self.bytes[7] = b'0'; }
     }
 
+    fn status_line(&mut self, code: u16) {
+        self.literal(b"HTTP/1.1 ");
+        self.decimal(code as usize);
+        match code {
+            200 => self.literal(b" OK"),
+            201 => self.literal(b" Created"),
+            202 => self.literal(b" Accepted"),
+            204 => self.literal(b" No Content"),
+            303 => self.literal(b" See Other"),
+            307 => self.literal(b" Temporary Redirect"),
+            308 => self.literal(b" Permanent Redirect"),
+            _ => self.literal(b" "),
+        }
+    }
+
     fn empty() -> Response { Response { bytes: [0u8; 2048], len: 0 } }
 
     fn append<const N: usize>(&mut self, data: &[u8; N], count: usize) -> bool {
@@ -128,18 +143,7 @@ impl Builder {
             return Response::error(Status::Internal);
         }
         let mut out = Response::empty();
-        out.literal(b"HTTP/1.1 ");
-        out.decimal(self.status as usize);
-        match self.status {
-            200 => out.literal(b" OK"),
-            201 => out.literal(b" Created"),
-            202 => out.literal(b" Accepted"),
-            204 => out.literal(b" No Content"),
-            303 => out.literal(b" See Other"),
-            307 => out.literal(b" Temporary Redirect"),
-            308 => out.literal(b" Permanent Redirect"),
-            _ => out.literal(b" "),
-        }
+        out.status_line(self.status);
         out.literal(b"\r\nConnection: close\r\n");
         if self.status == 204 || self.status == 304 {
             if n != 0 { return Response::error(Status::Internal); }
@@ -250,5 +254,137 @@ impl Response {
             at = end + 2;
         }
         false
+    }
+}
+
+/// Apply metadata to an already converted response.
+pub trait IntoResponseParts {
+    fn into_response_parts(self, response: Response) -> Response;
+}
+
+impl IntoResponseParts for () {
+    fn into_response_parts(self, response: Response) -> Response { response }
+}
+
+impl<T: IntoResponseParts + Drop> IntoResponseParts for core::Option<T> {
+    fn into_response_parts(self, response: Response) -> Response {
+        match self { core::Option::Some(v) => v.into_response_parts(response), core::Option::None => response }
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct ForceStatusCode(pub u16);
+
+impl IntoResponseParts for u16 {
+    fn into_response_parts(self, response: Response) -> Response {
+        // The fixed wire representation has no extensions. Conservatively
+        // preserve 500 unless the caller explicitly forces replacement.
+        if response.len >= 12 && same(&response.bytes, 9, 12, b"500") { return response; }
+        response.change_status(self)
+    }
+}
+
+impl IntoResponseParts for ForceStatusCode {
+    fn into_response_parts(self, response: Response) -> Response { response.change_status(self.0) }
+}
+
+impl IntoResponse for u16 {
+    fn into_response(self) -> Response { Response::builder().status(self).body(b"", 0) }
+}
+
+impl<R: IntoResponse + Drop> IntoResponse for (R,) {
+    fn into_response(self) -> Response { self.0.into_response() }
+}
+
+impl<A: IntoResponseParts + Drop, R: IntoResponse + Drop> IntoResponse for (A, R) {
+    fn into_response(self) -> Response { self.0.into_response_parts(self.1.into_response()) }
+}
+
+impl<A: IntoResponseParts + Drop, R: IntoResponse + Drop> IntoResponse for (u16, A, R) {
+    fn into_response(self) -> Response {
+        self.0.into_response_parts(self.1.into_response_parts(self.2.into_response()))
+    }
+}
+
+impl<'a, const K: usize, const V: usize, const N: usize> IntoResponseParts for [(&'a [u8; K], &'a [u8; V]); N] {
+    fn into_response_parts(self, mut response: Response) -> Response {
+        let mut i = 0usize;
+        while i < N {
+            let (name, value) = self[i];
+            let header = Response::builder().header(name, value);
+            if !header.valid { return Response::error(Status::Internal); }
+            response = response.replace_header(name, &header.out);
+            i += 1;
+        }
+        response
+    }
+}
+
+impl Response {
+    fn line_end(&self, start: usize) -> usize {
+        let mut i = start;
+        while i + 1 < self.len && i + 1 < 2048 {
+            if self.bytes[i] == 13 && self.bytes[i + 1] == 10 { return i; }
+            i += 1;
+        }
+        2048
+    }
+
+    fn append_range(&mut self, source: &Response, start: usize, end: usize) -> bool {
+        if start > end || end > source.len || end > 2048 || end - start > 2048 - self.len { return false; }
+        let mut i = start;
+        while i < end { self.bytes[self.len] = source.bytes[i]; self.len += 1; i += 1; }
+        true
+    }
+
+    fn replace_header<const N: usize>(self, name: &[u8; N], header: &Response) -> Response {
+        let mut out = Response::empty();
+        let mut at = self.line_end(0) + 2;
+        if !out.append_range(&self, 0, at) { return Response::error(Status::Internal); }
+        loop {
+            let end = self.line_end(at);
+            if end == 2048 { return Response::error(Status::Internal); }
+            if end == at {
+                if !out.append_range(header, 0, header.len) || !out.append_range(&self, at, self.len) {
+                    return Response::error(Status::Internal);
+                }
+                return out;
+            }
+            let mut colon = at;
+            while colon < end && self.bytes[colon] != 58 { colon += 1; }
+            if !same(&self.bytes, at, colon, name) && !out.append_range(&self, at, end + 2) {
+                return Response::error(Status::Internal);
+            }
+            at = end + 2;
+        }
+    }
+
+    fn change_status(self, code: u16) -> Response {
+        let end = self.line_end(0);
+        if code < 200 || code > 599 || end < 12 || end == 2048 { return Response::error(Status::Internal); }
+        let mut out = Response::empty();
+        out.status_line(code);
+        if code == 204 || code == 304 {
+            // Neither a body nor Content-Length belongs on this wire response.
+            out.literal(b"\r\n");
+            let mut at = end + 2;
+            loop {
+                let next = self.line_end(at);
+                if next == 2048 { return Response::error(Status::Internal); }
+                if next == at {
+                    if !out.append(b"\r\n", 2) { return Response::error(Status::Internal); }
+                    return out;
+                }
+                if !same(&self.bytes, at, at + 15, b"Content-Length:") && !out.append_range(&self, at, next + 2) {
+                    return Response::error(Status::Internal);
+                }
+                at = next + 2;
+            }
+        }
+        if same(&self.bytes, 9, 12, b"204") || same(&self.bytes, 9, 12, b"304") {
+            out.literal(b"\r\nContent-Length: 0");
+        }
+        if !out.append_range(&self, end, self.len) { return Response::error(Status::Internal); }
+        out
     }
 }

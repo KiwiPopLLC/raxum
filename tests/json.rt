@@ -34,6 +34,8 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let created = (201u16, Json(Input { id: 7 })).into_response();
+    if created.bytes[11] != 49 || created.bytes[created.len - 2] != 55 { return 34; }
     let flat = flat_cases();
     if flat != 0 { return flat; }
     let rc = extractors();
