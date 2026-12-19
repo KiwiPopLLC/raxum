@@ -222,7 +222,9 @@ local fixtures only.
 Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
 Use [crates-http](crates-http) for the HTTP loopback tests and
 [crates-service](crates-service) for the concurrent shutdown test.
-Both need a sibling Rokio checkout with `task::JoinSet`.
+Both need a sibling Rokio checkout with `task::JoinSet`. The service test
+uses IPv4 and IPv6 loopback with Rokio IPv6 support. It skips the second
+run if Linux reports that the family or loopback address is unavailable.
 Use [crates-hello](crates-hello) as the manifest for the network example.
 The executable prints its chosen loopback port and serves until stopped.
 

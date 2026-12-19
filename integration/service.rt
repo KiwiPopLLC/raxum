@@ -3,7 +3,7 @@ use core::Option::{None, Some};
 use raxum::{Request, Response, Router, Status};
 use raxum::routing::get;
 use raxum::middleware::{from_fn, map_response};
-use rokio::net::{TcpListener, TcpStream};
+use rokio::net::{SocketAddr, TcpListener, TcpStream};
 use rokio::sync::oneshot;
 use rokio::time::timeout;
 
@@ -32,8 +32,8 @@ async fn handle(app: Router, request: Request, state: u32) -> Response {
 
 async fn stop(receiver: oneshot::Receiver<'_, ()>) { receiver.await; }
 
-async fn begin(port: u16) -> Result<TcpStream, isize> {
-    let mut stream = match TcpStream::connect(port).await { Ok(s) => s, Err(e) => return Err(e) };
+async fn begin(address: SocketAddr) -> Result<TcpStream, isize> {
+    let mut stream = match TcpStream::connect(address).await { Ok(s) => s, Err(e) => return Err(e) };
     if let Err(e) = stream.write_all(b"GET /", 5).await { return Err(e); }
     Ok(stream)
 }
@@ -68,14 +68,14 @@ async fn finish(mut stream: TcpStream, allow: bool) -> bool {
     true
 }
 
-async fn capacity(port: u16) -> u8 {
+async fn capacity(address: SocketAddr) -> u8 {
     let mut held = [None, None, None, None, None, None, None, None, None, None, None, None];
     let mut i = 0usize;
     while i < 12 {
-        match begin(port).await { Ok(stream) => held[i] = Some(stream), Err(_) => return 20 }
+        match begin(address).await { Ok(stream) => held[i] = Some(stream), Err(_) => return 20 }
         i += 1;
     }
-    let mut queued = match begin(port).await { Ok(s) => s, Err(_) => return 21 };
+    let mut queued = match begin(address).await { Ok(s) => s, Err(_) => return 21 };
     if let Err(_) = queued.write_all(b" HTTP/1.0\r\n\r\n", 13).await { return 22; }
     // Every accepted connection is waiting for the rest of its request.
     // The completed thirteenth request must remain in the kernel backlog.
@@ -100,18 +100,18 @@ async fn capacity(port: u16) -> u8 {
     0
 }
 
-async fn clients(port: u16, sender: oneshot::Sender<'_, ()>) -> u8 {
-    let limited = capacity(port).await;
+async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
+    let limited = capacity(address).await;
     if limited != 0 { return limited; }
-    let result = pipeline(port).await;
+    let result = pipeline(address).await;
     if result != 0 { return result; }
-    let mut idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 34 };
+    let mut idle = match TcpStream::connect(address).await { Ok(s) => s, Err(_) => return 34 };
     if !write(&mut idle, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await { return 35; }
     if !expect(&mut idle, b"HTTP/1.1 202 Accepted\r\nContent-Length: 5\r\n\r\nguard").await { return 36; }
-    let a = match begin(port).await { Ok(s) => s, Err(_) => return 1 };
-    let b = match begin(port).await { Ok(s) => s, Err(_) => return 2 };
-    let c = match begin(port).await { Ok(s) => s, Err(_) => return 3 };
-    let d = match begin(port).await { Ok(s) => s, Err(_) => return 4 };
+    let a = match begin(address).await { Ok(s) => s, Err(_) => return 1 };
+    let b = match begin(address).await { Ok(s) => s, Err(_) => return 2 };
+    let c = match begin(address).await { Ok(s) => s, Err(_) => return 3 };
+    let d = match begin(address).await { Ok(s) => s, Err(_) => return 4 };
     // Completing the fourth connection demonstrates that the first three
     // are already accepted. They must survive the shutdown notification.
     if !finish(d, false).await { return 5; }
@@ -132,14 +132,23 @@ async fn checks() -> u8 {
     let mut i = 0usize;
     while i < 9 { invalid = invalid.layer(from_fn(gate)); i += 1; }
     match invalid.validate() { Err(-28) => {}, _ => return 10 }
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 11 };
+    let code = exercise(listener).await;
+    if code != 0 { return code; }
+    match TcpListener::bind(b"[::1]:0").await {
+        Ok(v6) => exercise(v6).await,
+        Err(-97) => 0, Err(-99) => 0, _ => 38,
+    }
+}
+
+async fn exercise(listener: TcpListener) -> u8 {
     let app = Router::new().route(b"/", get(1)).with_state(42u32).handler(handle)
         .layer(from_fn(gate)).layer(map_response(rewrite));
-    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 11 };
-    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 12 };
+    let address = match listener.local_addr() { Ok(a) => a, Err(_) => return 12 };
     let mut storage = oneshot::Storage::new();
     let (tx, rx) = match oneshot::channel(&mut storage) { Ok(pair) => pair, Err(_) => return 13 };
     let server = raxum_rokio::serve_with_graceful_shutdown(&listener, app, stop(rx));
-    match rokio::join!(server, clients(port, tx)) { (Ok(()), n) => n, _ => 14 }
+    match rokio::join!(server, clients(address, tx)) { (Ok(()), n) => n, _ => 14 }
 }
 
 fn main() -> u8 {
@@ -166,8 +175,8 @@ async fn expect<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool 
     true
 }
 
-async fn pipeline(port: u16) -> u8 {
-    let mut stream = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 30 };
+async fn pipeline(address: SocketAddr) -> u8 {
+    let mut stream = match TcpStream::connect(address).await { Ok(s) => s, Err(_) => return 30 };
     // One read may contain a full chunked request and both following heads.
     let batch = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nHEAD / HTTP/1.1\r\nX-Mode: open\r\n\r\nGET / HTTP/1.1\r\nConnection: keep-alive, ClOsE\r\n\r\n";
     if !write(&mut stream, batch).await { return 31; }
