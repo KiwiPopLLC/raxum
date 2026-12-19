@@ -29,6 +29,15 @@ impl Response {
             303 => self.literal(b" See Other"),
             307 => self.literal(b" Temporary Redirect"),
             308 => self.literal(b" Permanent Redirect"),
+            400 => self.literal(b" Bad Request"),
+            404 => self.literal(b" Not Found"),
+            405 => self.literal(b" Method Not Allowed"),
+            413 => self.literal(b" Content Too Large"),
+            415 => self.literal(b" Unsupported Media Type"),
+            417 => self.literal(b" Expectation Failed"),
+            422 => self.literal(b" Unprocessable Entity"),
+            431 => self.literal(b" Request Header Fields Too Large"),
+            500 => self.literal(b" Internal Server Error"),
             _ => self.literal(b" "),
         }
     }

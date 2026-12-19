@@ -4,6 +4,9 @@ use raxum::response::IntoResponse;
 use ravel::{Deserialize, Serialize};
 use ravel_json::{Document, Error, Kind};
 
+mod rejection;
+pub use rejection::RejectionText;
+
 #[derive(Drop)]
 pub struct Json<T>(pub T);
 
@@ -30,7 +33,9 @@ impl JsonRejection {
 }
 
 impl IntoResponse for JsonRejection {
-    fn into_response(self) -> Response { Response::error(self.status()) }
+    fn into_response(self) -> Response {
+        (self.status().as_u16(), self.body_text()).into_response()
+    }
 }
 
 impl<T: Deserialize> Json<T> {

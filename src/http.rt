@@ -10,6 +10,18 @@ pub enum Status {
     UnsupportedMediaType, ExpectationFailed, UnprocessableEntity, Internal,
 }
 
+impl Status {
+    pub fn as_u16(&self) -> u16 {
+        match self {
+            Status::BadRequest => 400, Status::NotFound => 404,
+            Status::MethodNotAllowed | Status::Allow(_) => 405,
+            Status::PayloadTooLarge => 413, Status::UnsupportedMediaType => 415,
+            Status::ExpectationFailed => 417, Status::UnprocessableEntity => 422,
+            Status::TooLarge => 431, Status::Internal => 500,
+        }
+    }
+}
+
 pub struct Method {}
 impl Method {
     pub const GET: u8 = 0;

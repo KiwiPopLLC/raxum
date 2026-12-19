@@ -5,6 +5,8 @@ The [hello example](examples/hello/main.rt) runs concurrent connections on
 [Rokio](https://github.com/KiwiPopLLC/rokio) and uses
 [Ravel JSON](https://github.com/KiwiPopLLC/ravel-json) to escape a greeting.
 
+[Axum compatibility and remaining differences](PARITY.md)
+
 ```http
 GET /hello/Kiwi HTTP/1.1
 Host: localhost
@@ -211,10 +213,34 @@ fn echo(request: &Request) -> Response {
 ```
 
 `Json::from_request` accepts `application/json` and structured JSON subtypes
-such as `application/problem+json`. It ignores media parameters and rejects
-duplicate Content-Type headers during framing. `JsonRejection` preserves codec
-errors for inspection. Its response omits input details. Missing or unsupported
-types yield 415, syntax errors 400, and incompatible data 422.
+such as `application/problem+json`. It checks the subtype and last suffix
+and validates MIME parameters even when the decoder ignores their values.
+Use `application/json; charset=utf-8`. A space before the semicolon or
+an unterminated quoted parameter yields 415. Framing rejects duplicate
+Content-Type headers.
+
+Missing or unsupported types yield 415, syntax errors 400 and incompatible
+data 422. `JsonRejection::into_response()` sends a UTF-8 plain-text body.
+`body_text()` returns the same message as an owned, serializable
+`raxum_json::RejectionText` of at most 128 bytes. Read `len()` bytes of
+`as_bytes()`. Build a custom JSON response with the original status.
+
+```rattle
+use ravel::Serialize;
+use raxum::response::IntoResponse;
+
+#[derive(Serialize, Drop)]
+struct Problem { message: raxum_json::RejectionText }
+
+fn problem(e: raxum_json::JsonRejection) -> raxum::Response {
+    (e.status().as_u16(), raxum_json::Json(Problem { message: e.body_text() })).into_response()
+}
+```
+
+The rejection retains the original codec error for inspection.
+Ravel reports a byte offset for syntax errors and a category for schema
+failures. These messages omit request values, Serde field paths and
+line/column details.
 
 Extraction uses 256 document entries and 4,096 bytes of string storage.
 Exhausting the parser document yields 413. Use `Json::from_bytes` with

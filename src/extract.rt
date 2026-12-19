@@ -88,8 +88,8 @@ impl Param {
         true
     }
 
-    /// Match a media type without its parameters. Allow a structured suffix
-    /// such as "+json" only when the caller requests that behavior.
+    /// Match a bare form type or, in suffix mode, a parsed MIME subtype
+    /// or its last structured suffix (as used by the JSON extractor).
     pub fn is_media_type<const N: usize, const M: usize>(
         &self, major: &[u8; N], subtype: &[u8; M], suffix: bool,
     ) -> bool {
@@ -97,16 +97,54 @@ impl Param {
             || !same(&self.bytes, 0, N, major) { return false; }
         let start = N + 1;
         let mut end = start;
+        let mut plus = start;
         while end < self.len && token(self.bytes[end]) {
-            if self.bytes[end] == b'*' { return false; }
+            if self.bytes[end] == b'+' && end > start { plus = end; }
             end += 1;
+        }
+        if suffix {
+            if !self.mime_parameters(end) { return false; }
+            if plus > start {
+                return same(&self.bytes, start, plus, subtype)
+                    || same(&self.bytes, plus + 1, end, subtype);
+            }
+            return same(&self.bytes, start, end, subtype);
         }
         let mut i = end;
         while i < self.len && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
         if i < self.len && self.bytes[i] != b';' { return false; }
-        same(&self.bytes, start, end, subtype) || (suffix && M < end - start
-            && end - M > start + 1 && self.bytes[end - M - 1] == b'+'
-            && same(&self.bytes, end - M, end, subtype))
+        same(&self.bytes, start, end, subtype)
+    }
+
+    // A semicolon inside a quoted parameter is data. Validate the whole
+    // header before accepting the subtype, including unused parameters.
+    fn mime_parameters(&self, mut i: usize) -> bool {
+        while i < self.len {
+            if self.bytes[i] != b';' { return false; }
+            i += 1;
+            while i < self.len && self.bytes[i] == 32 { i += 1; }
+            if i == self.len { return true; }
+            let key = i;
+            while i < self.len && token(self.bytes[i]) { i += 1; }
+            if i == key || i == self.len || self.bytes[i] != b'=' { return false; }
+            i += 1;
+            if i < self.len && self.bytes[i] == 34 {
+                i += 1;
+                let start = i;
+                while i < self.len && (i == start || self.bytes[i] != 34) {
+                    if self.bytes[i] < 32 || self.bytes[i] > 126 { return false; }
+                    i += 1;
+                }
+                if i == self.len { return false; }
+                i += 1;
+                while i < self.len && self.bytes[i] == 32 { i += 1; }
+            } else {
+                let start = i;
+                while i < self.len && token(self.bytes[i]) { i += 1; }
+                if i == start && i < self.len { return false; }
+            }
+        }
+        true
     }
 
     pub fn as_u32(&self) -> Result<u32, Status> {

@@ -1,0 +1,80 @@
+//! Rejection bodies contain bounded diagnostics, never request contents.
+use super::JsonRejection;
+use raxum::{Response, Status, response::IntoResponse};
+use ravel_json::Kind;
+
+#[derive(Drop)]
+pub struct RejectionText { bytes: [u8; 128], len: usize }
+
+impl RejectionText {
+    pub fn as_bytes(&self) -> &[u8; 128] { &self.bytes }
+    pub fn len(&self) -> usize { self.len }
+
+    // Only fixed ASCII messages and decimal offsets reach this buffer.
+    fn push<const N: usize>(&mut self, bytes: &[u8; N]) {
+        let mut i = 0usize;
+        while i < N && self.len < 128 {
+            self.bytes[self.len] = bytes[i];
+            self.len += 1;
+            i += 1;
+        }
+    }
+    fn decimal(&mut self, n: usize) {
+        if n >= 10 { self.decimal(n / 10); }
+        self.push(&[48 + (n % 10) as u8]);
+    }
+}
+
+impl ravel::Serialize for RejectionText {
+    fn serialize<S: ravel::Serializer>(&self, out: &mut S) -> Result<(), ravel::Error> {
+        out.serialize_str(&self.bytes, self.len)
+    }
+}
+
+impl IntoResponse for RejectionText {
+    fn into_response(self) -> Response { Response::text(&self.bytes, self.len) }
+}
+
+impl JsonRejection {
+    pub fn body_text(&self) -> RejectionText {
+        let mut out = RejectionText { bytes: [0u8; 128], len: 0 };
+        match self {
+            JsonRejection::MissingJsonContentType =>
+                out.push(b"Expected request with `Content-Type: application/json`"),
+            JsonRejection::BytesRejection(Status::PayloadTooLarge) =>
+                out.push(b"Failed to buffer the request body: length limit exceeded"),
+            JsonRejection::BytesRejection(Status::TooLarge) =>
+                out.push(b"Request header fields too large"),
+            JsonRejection::BytesRejection(_) => out.push(b"Failed to buffer the request body"),
+            JsonRejection::Capacity(_) => out.push(b"JSON document capacity exceeded"),
+            JsonRejection::JsonDataError(e) => {
+                out.push(b"Failed to deserialize the JSON body into the target type: ");
+                match &e.kind {
+                    Kind::Schema(ravel::Error::MissingKey) | Kind::Schema(ravel::Error::Missing(_)) =>
+                        out.push(b"missing field"),
+                    Kind::Schema(ravel::Error::UnknownField(_)) => out.push(b"unknown field"),
+                    Kind::Schema(ravel::Error::UnknownVariant) => out.push(b"unknown variant"),
+                    Kind::Schema(ravel::Error::DuplicateKey) | Kind::Schema(ravel::Error::Duplicate(_)) =>
+                        out.push(b"duplicate field"),
+                    Kind::Schema(ravel::Error::Number) => out.push(b"invalid number"),
+                    Kind::Schema(ravel::Error::Index) => out.push(b"invalid length"),
+                    Kind::Schema(ravel::Error::Capacity) => out.push(b"value exceeds capacity"),
+                    _ => out.push(b"invalid type"),
+                }
+            }
+            JsonRejection::JsonSyntaxError(e) => {
+                out.push(b"Failed to parse the request body as JSON: ");
+                match &e.kind {
+                    Kind::UnexpectedEnd => out.push(b"unexpected end of input"),
+                    Kind::InvalidUtf8 => out.push(b"invalid UTF-8"),
+                    Kind::Escape => out.push(b"invalid escape"),
+                    Kind::Number => out.push(b"invalid number"),
+                    _ => out.push(b"invalid syntax"),
+                }
+                out.push(b" at byte ");
+                out.decimal(e.offset);
+            }
+        }
+        out
+    }
+}
