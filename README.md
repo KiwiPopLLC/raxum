@@ -127,7 +127,7 @@ use raxum::response::IntoResponse;
 use raxum_json::Json;
 use ravel::{Serialize, Deserialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Drop)]
 struct Item { id: u32, active: bool }
 
 fn echo(request: &Request) -> Response {
@@ -164,28 +164,30 @@ composition, conflicts and invalid responses. The [HTTP checks](integration/main
 exercise methods, headers, percent decoding, forms, binary bodies,
 truncated input and ambiguous framing.
 
+Use `routing::on(MethodFilter::GET.or(MethodFilter::QUERY), id)` to
+share a handler. Combine disjoint handlers with `MethodRouter::merge`.
+A method-level `fallback(id)` handles unmatched verbs on that route.
+CONNECT and QUERY use the existing path-based request parser. CONNECT
+tunneling and authority-form request targets are unsupported.
+
 ## Build and test
 
-All executable source, including the tests, is Rattle. The [crates](crates)
-file lists crate roots and their dependencies in the format read by the
-[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
 The core tests use the bootstrap core from a sibling `rokio` checkout.
 The hello example also needs sibling `ravel` and `ravel-json` checkouts.
 
-For the hello example, use the [Rokio compiler setup](https://github.com/KiwiPopLLC/rokio#compiler-setup)
-to expose the socket syscalls in a separate Stage 0 checkout.
+Use the [self-hosted Rattle compiler at 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source)
+on x86-64 Linux. Put its `rattle/build` directory on `PATH` and run these
+commands in Bash from the repository root.
 
-Build AnTT for that revision. Set `ANTT` to its absolute executable path
-and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
-spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
-`UNCOMPILED` at an empty file so unsupported items fail the build.
+```bash
+manifest=crates
+mapfile -t inputs < <(sed 's/ /=/; s/ /,/g' "$manifest")
+rattle build --unproved --crate-name app --output ./test-app \
+    --library-crates core,os "${inputs[@]}" && ./test-app
+```
 
-From the repository root, invoke the compiler as
-`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
-`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
-Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
-status means the tests passed. Stage 0 does not verify source contracts
-or borrowing. Use trusted local fixtures only.
+A successful test exits with zero. This build skips proofs. Use trusted
+local fixtures only.
 
 Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
 Use [crates-http](crates-http) for the HTTP loopback tests and

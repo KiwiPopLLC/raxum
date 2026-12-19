@@ -3,15 +3,35 @@
 use crate::http::{Method, Request, Status, token};
 use crate::extract::Param;
 
+#[derive(Copy, Drop)]
+pub struct MethodFilter(u16);
+
+impl MethodFilter {
+    pub const GET: MethodFilter = MethodFilter(1);
+    pub const HEAD: MethodFilter = MethodFilter(2);
+    pub const POST: MethodFilter = MethodFilter(4);
+    pub const PUT: MethodFilter = MethodFilter(8);
+    pub const PATCH: MethodFilter = MethodFilter(16);
+    pub const DELETE: MethodFilter = MethodFilter(32);
+    pub const OPTIONS: MethodFilter = MethodFilter(64);
+    pub const TRACE: MethodFilter = MethodFilter(128);
+    pub const CONNECT: MethodFilter = MethodFilter(512);
+    pub const QUERY: MethodFilter = MethodFilter(1024);
+
+    pub fn or(self, other: MethodFilter) -> MethodFilter { MethodFilter(self.0 | other.0) }
+}
+
+pub fn on(filter: MethodFilter, id: u16) -> MethodRouter { MethodRouter::new().on(filter, id) }
+
 #[derive(Copy)]
 pub struct MethodRouter {
-    handlers: [u16; 9],
+    handlers: [u16; 11],
     mask: u16,
     conflict: bool,
 }
 
 impl MethodRouter {
-    pub fn new() -> MethodRouter { MethodRouter { handlers: [0u16; 9], mask: 0, conflict: false } }
+    pub fn new() -> MethodRouter { MethodRouter { handlers: [0u16; 11], mask: 0, conflict: false } }
 
     fn add(mut self, index: usize, id: u16) -> MethodRouter {
         let bit = 1u16 << index;
@@ -21,9 +41,10 @@ impl MethodRouter {
         self
     }
 
-    fn merge(mut self, right: &MethodRouter) -> MethodRouter {
+    pub fn merge(mut self, right: MethodRouter) -> MethodRouter {
+        if right.conflict { self.conflict = true; }
         let mut i = 0usize;
-        while i < 9 {
+        while i < 11 {
             if right.mask & (1u16 << i) != 0 { self = self.add(i, right.handlers[i]); }
             i += 1;
         }
@@ -38,6 +59,18 @@ impl MethodRouter {
         let allowed = if self.mask & 1 != 0 { self.mask | 2 } else { self.mask };
         Err(Status::Allow(allowed))
     }
+    pub fn on(mut self, filter: MethodFilter, id: u16) -> MethodRouter {
+        let mut i = 0usize;
+        while i < 11 {
+            if filter.0 & (1u16 << i) != 0 { self = self.add(i, id); }
+            i += 1;
+        }
+        self
+    }
+
+    pub fn fallback(self, id: u16) -> MethodRouter { self.any(id) }
+    pub fn connect(self, id: u16) -> MethodRouter { self.add(9, id) }
+    pub fn query(self, id: u16) -> MethodRouter { self.add(10, id) }
     pub fn get(self, id: u16) -> MethodRouter { self.add(0, id) }
     pub fn head(self, id: u16) -> MethodRouter { self.add(1, id) }
     pub fn post(self, id: u16) -> MethodRouter { self.add(2, id) }
@@ -49,6 +82,8 @@ impl MethodRouter {
     pub fn any(self, id: u16) -> MethodRouter { self.add(8, id) }
 }
 
+pub fn connect(id: u16) -> MethodRouter { MethodRouter::new().connect(id) }
+pub fn query(id: u16) -> MethodRouter { MethodRouter::new().query(id) }
 pub fn get(id: u16) -> MethodRouter { MethodRouter::new().get(id) }
 pub fn head(id: u16) -> MethodRouter { MethodRouter::new().head(id) }
 pub fn post(id: u16) -> MethodRouter { MethodRouter::new().post(id) }
@@ -232,7 +267,7 @@ impl Router {
                     self.fail(RouteError::Conflict);
                     return;
                 }
-                let methods = self.routes[i].methods.merge(&route.methods);
+                let methods = self.routes[i].methods.merge(route.methods);
                 if methods.conflict { self.fail(RouteError::Conflict); return; }
                 self.routes[i].methods = methods;
                 return;

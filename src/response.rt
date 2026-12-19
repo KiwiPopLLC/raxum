@@ -52,6 +52,8 @@ impl Response {
                 if mask & 32 != 0 { if mask & 31 != 0 { out.literal(b", "); } out.literal(b"DELETE"); }
                 if mask & 64 != 0 { if mask & 63 != 0 { out.literal(b", "); } out.literal(b"OPTIONS"); }
                 if mask & 128 != 0 { if mask & 127 != 0 { out.literal(b", "); } out.literal(b"TRACE"); }
+                if mask & 512 != 0 { if mask & 255 != 0 { out.literal(b", "); } out.literal(b"CONNECT"); }
+                if mask & 1024 != 0 { if mask & 767 != 0 { out.literal(b", "); } out.literal(b"QUERY"); }
             }
             Status::TooLarge => out.literal(b"431 Request Header Fields Too Large"),
             Status::PayloadTooLarge => out.literal(b"413 Content Too Large"),

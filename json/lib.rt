@@ -4,8 +4,10 @@ use raxum::response::IntoResponse;
 use ravel::{Deserialize, Serialize};
 use ravel_json::{Document, Error, Kind};
 
+#[derive(Drop)]
 pub struct Json<T>(pub T);
 
+#[derive(Drop)]
 pub enum JsonRejection {
     MissingJsonContentType,
     BytesRejection(Status),
@@ -64,7 +66,7 @@ impl<T: Deserialize> Json<T> {
     }
 }
 
-impl<T: Serialize> IntoResponse for Json<T> {
+impl<T: Serialize + Drop> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         let mut out = [0u8; 2048];
         match ravel_json::to_writer(&self.0, &mut out) {

@@ -1,5 +1,5 @@
 use raxum::{Request, Status, Router, Response};
-use raxum::routing::{get, post, any, RouteError};
+use raxum::routing::{get, post, any, on, MethodFilter, RouteError};
 
 fn request<const N: usize>(data: &[u8; N]) -> Request {
     let mut req = Request::new();
@@ -8,6 +8,14 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
 }
 
 fn main() -> u8 {
+    let methods = on(MethodFilter::GET.or(MethodFilter::QUERY), 91).merge(post(92));
+    let router = Router::new().route(b"/read", methods);
+    let query = request(b"QUERY /read HTTP/1.1\r\n\r\n");
+    match router.recognize(&query) { Ok(m) => if m.handler != 91 { return 210; }, _ => return 211 }
+    let patch = request(b"PATCH /read HTTP/1.1\r\n\r\n");
+    match router.recognize(&patch) { Err(Status::Allow(1031)) => {}, _ => return 212 }
+    if let Ok(_) = Router::new().route(b"/", methods.get(93)).validate() { return 213; }
+
     let mut req = Request::new();
     if let Ok(true) = req.push(b"GET /xy/", 8) { return 1; }
     let end = b"Q%20R?x HTTP/1.1\r\n\r\n";

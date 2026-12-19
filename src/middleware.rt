@@ -5,12 +5,11 @@ use core::Copy;
 fn pass(_: &Request) -> Result<(), Response> { Ok(()) }
 fn identity(response: Response) -> Response { response }
 
-#[derive(Copy)]
+#[derive(Copy, Drop)]
 pub struct Layer {
     before: fn(&Request) -> Result<(), Response>,
     after: fn(Response) -> Response,
 }
-impl Drop for Layer { fn drop(&mut self) {} }
 
 pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
     Layer { before: check, after: identity }

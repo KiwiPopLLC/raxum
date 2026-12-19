@@ -4,7 +4,7 @@ use raxum_json::{Json, JsonRejection};
 use ravel::{Serialize, Deserialize};
 use ravel_json::Document;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Drop)]
 struct Input { id: u8 }
 
 fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {

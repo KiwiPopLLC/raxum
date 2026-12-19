@@ -18,6 +18,8 @@ impl Method {
     pub const OPTIONS: u8 = 6;
     pub const TRACE: u8 = 7;
     pub const OTHER: u8 = 8;
+    pub const CONNECT: u8 = 9;
+    pub const QUERY: u8 = 10;
 }
 
 #[derive(Drop)]
@@ -56,6 +58,7 @@ pub(crate) fn same<const N: usize, const M: usize>(data: &[u8; N], start: usize,
     true
 }
 
+#[derive(Drop)]
 struct Header { colon: usize, start: usize, end: usize, next: usize }
 
 impl Request {
@@ -132,6 +135,8 @@ impl Request {
             else if self.matches(0, b"DELETE ") { Method::DELETE }
             else if self.matches(0, b"OPTIONS ") { Method::OPTIONS }
             else if self.matches(0, b"TRACE ") { Method::TRACE }
+            else if self.matches(0, b"CONNECT ") { Method::CONNECT }
+            else if self.matches(0, b"QUERY ") { Method::QUERY }
             else { Method::OTHER };
         i += 1;
         if i >= self.head || self.bytes[i] != b'/' { return Err(Status::BadRequest); }
