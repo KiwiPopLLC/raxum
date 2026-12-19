@@ -1,6 +1,7 @@
 //! A typed async handler with synchronous request guards and response maps.
 use crate::{Request, Response, Router, Status};
-use core::Copy;
+use core::clone::Clone;
+use core::marker::Copy;
 
 fn pass(_: &Request) -> Result<(), Response> { Ok(()) }
 fn identity(response: Response) -> Response { response }
@@ -10,7 +11,6 @@ pub struct Layer {
     before: fn(&Request) -> Result<(), Response>,
     after: fn(Response) -> Response,
 }
-impl Drop for Layer { fn drop(&mut self) {} }
 
 pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
     Layer { before: check, after: identity }
@@ -86,3 +86,6 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
 }
 
 impl<S: Drop, F> Drop for Service<S, F> { fn drop(&mut self) {} }
+
+impl Clone for Layer { fn clone(&self) -> Self { *self } }
+impl<S: Copy> Clone for WithState<S> { fn clone(&self) -> Self { *self } }

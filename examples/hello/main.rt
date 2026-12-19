@@ -7,7 +7,7 @@ use rokio::net::TcpListener;
 use rokio::task::yield_now;
 use rokio::runtime::Runtime;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Drop)]
 struct Item { id: u32, active: bool }
 
 // JSON is an application dependency. The router only handles bytes.

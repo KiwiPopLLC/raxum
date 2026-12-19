@@ -56,6 +56,7 @@ pub(crate) fn same<const N: usize, const M: usize>(data: &[u8; N], start: usize,
     true
 }
 
+#[derive(Drop)]
 struct Header { colon: usize, start: usize, end: usize, next: usize }
 
 impl Request {

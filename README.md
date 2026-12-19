@@ -127,7 +127,7 @@ use raxum::response::IntoResponse;
 use raxum_json::Json;
 use ravel::{Serialize, Deserialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Drop)]
 struct Item { id: u32, active: bool }
 
 fn echo(request: &Request) -> Response {
@@ -166,30 +166,18 @@ truncated input and ambiguous framing.
 
 ## Build and test
 
-All executable source, including the tests, is Rattle. The [crates](crates)
-file lists crate roots and their dependencies in the format read by the
-[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
-The core tests use the bootstrap core from a sibling `rokio` checkout.
-The hello example also needs sibling `ravel` and `ravel-json` checkouts.
+Use the [self-hosted Rattle compiler at 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source) on `PATH`. Check out [Rokio](https://github.com/KiwiPopLLC/rokio) as `../rokio` for the [router tests](crates) and [concurrent shutdown tests](crates-service). The [typed JSON tests](crates-json) use sibling directories `../rattle`, `../ravel` and `../ravel-json` and the standard core from the pinned Rattle checkout.
 
-For the hello example, use the [Rokio compiler setup](https://github.com/KiwiPopLLC/rokio#compiler-setup)
-to expose the socket syscalls in a separate Stage 0 checkout.
+Run from the repository root in Bash. The executable targets x86-64 Linux.
 
-Build AnTT for that revision. Set `ANTT` to its absolute executable path
-and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
-spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
-`UNCOMPILED` at an empty file so unsupported items fail the build.
+```bash
+manifest=crates
+mapfile -t inputs < <(sed 's/ /=/; s/ /,/g' "$manifest")
+rattle build --unproved --library-crates core --crate-name app --output ./test-app "${inputs[@]}"
+```
 
-From the repository root, invoke the compiler as
-`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
-`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
-Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
-status means the tests passed. Stage 0 does not verify source contracts
-or borrowing. Use trusted local fixtures only.
+Run `./test-app` on x86-64 Linux or `qemu-x86_64-static -cpu max ./test-app` on ARM64 Linux. A successful test exits with zero. This build skips proofs. Use trusted local inputs only.
 
-Use [crates-json](crates-json) for [typed JSON tests](tests/json.rt).
-Use [crates-http](crates-http) for the HTTP loopback tests and
-[crates-service](crates-service) for the concurrent shutdown test.
-Both need a sibling Rokio checkout with `task::JoinSet`.
-Use [crates-hello](crates-hello) as the manifest for the network example.
-The executable prints its chosen loopback port and serves until stopped.
+For `crates-service`, change the library list to `core,os`. Use `core` for `crates-json`.
+
+The [HTTP integration program](crates-http) and [hello example](crates-hello) currently require incompatible cores. Rokio needs its own task context, while Ravel depends on the standard core's conversion and array APIs. Test the service and JSON manifests separately until the two can share a core.

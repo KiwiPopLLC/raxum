@@ -2,6 +2,7 @@
 //! dispatch heterogeneous async functions without boxing futures.
 use crate::http::{Method, Request, Status, token};
 use crate::extract::Param;
+use core::clone::Clone;
 
 #[derive(Copy)]
 pub struct MethodRouter {
@@ -330,3 +331,8 @@ impl Router {
         Ok(MatchedPath { handler, route, request: req })
     }
 }
+
+impl Clone for MethodRouter { fn clone(&self) -> Self { *self } }
+impl Clone for Route { fn clone(&self) -> Self { *self } }
+impl Clone for RouteError { fn clone(&self) -> Self { *self } }
+impl Clone for Router { fn clone(&self) -> Self { *self } }
