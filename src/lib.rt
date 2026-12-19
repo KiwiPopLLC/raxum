@@ -1,4 +1,6 @@
 //! Bounded HTTP requests, typed route matching and response framing.
+mod extensions;
+pub use extensions::Extension;
 pub mod http;
 pub mod extract;
 pub mod response;

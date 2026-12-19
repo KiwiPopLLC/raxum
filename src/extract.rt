@@ -1,4 +1,6 @@
 //! Small owned values. Percent decoding is applied after splitting on delimiters.
+pub use crate::extensions::{ConnectInfo, Extension};
+pub mod connect_info { pub use crate::extensions::{Connected, ConnectInfo, MockConnectInfo}; }
 pub use crate::http::Request;
 use crate::http::{Method, Status, same, token};
 

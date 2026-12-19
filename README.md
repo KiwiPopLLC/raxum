@@ -564,3 +564,36 @@ Canceling the reply drops its source and socket. An idle source may not
 detect a disconnected client until the next write. Use an outer timeout
 to bound the wait. Streaming responses currently bypass buffered router
 handlers and their middleware.
+
+### Request extensions and peer addresses
+
+Use the matching Rokio bootstrap core with `core::any::TypeId`.
+`request.extensions_mut().insert(value)` returns the previous value
+of the same type, if any. Access entries with `get::<T>()`,
+`get_mut::<T>()`, `remove::<T>()` or `clear()`. Keys include generic
+arguments. A request owns up to eight static values, each in its own
+4096-byte page. Insertion returns -28 for a ninth type, -75 for a
+value too large or over-aligned, and -12 for allocation failure.
+Replacing an existing type works at capacity. Dropping the request
+also drops any values still in the map.
+
+`request.extract_parts::<Extension<T>>()` copies a value out or
+rejects the request with status 500. Use `Option<Extension<T>>` to
+allow a missing entry. Borrow non-copy values directly from the map.
+
+For TCP, pass `app.into_make_service_with_connect_info::<SocketAddr>()`
+to `raxum_rokio::serve` or `serve_with_graceful_shutdown`. A router
+of mounted services and a configured async service both support this
+method. Read the address with
+`request.extract_parts::<raxum::extract::ConnectInfo<SocketAddr>>()`.
+The listener supplies the address, independent of forwarding headers.
+Plain services and `into_make_service()` omit this entry.
+
+A custom `extract::connect_info::Connected<A>` implementation takes the
+owned listener address once per connection. Its copyable result is
+inserted before guards on every request, including keep-alive requests.
+Tests can insert `MockConnectInfo<T>` as a fallback. An actual
+`ConnectInfo<T>` takes precedence. The adapter supplies the address
+only, without access to the live stream. See the
+[ownership tests](integration/extensions.rt) and
+[TCP and Unix examples](integration/service.rt).

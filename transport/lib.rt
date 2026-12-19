@@ -68,6 +68,7 @@ pub async fn reply<I: AsyncRead + AsyncWrite>(stream: &mut I, response: &Respons
 
 use core::Copy;
 use raxum::Service;
+use raxum::middleware::{MakeService, RequestInfo};
 use rokio::net::TcpListener;
 use rokio::time::timeout;
 
@@ -99,8 +100,8 @@ async fn read_next<I: AsyncRead + AsyncWrite>(stream: &mut I, input: &mut Pendin
     }
 }
 
-async fn connection<S, F, I: AsyncRead + AsyncWrite + Drop + 'static>(mut stream: I, service: Service<S, F>,
-    stop: mpsc::Sender<'static, u8, 1>)
+async fn connection<S, F, C: RequestInfo + Drop + 'static, I: AsyncRead + AsyncWrite + Drop + 'static>(
+    mut stream: I, service: Service<S, F>, info: C, stop: mpsc::Sender<'static, u8, 1>)
     where S: Copy + Drop, F: Future<Output = Response> + Drop {
     let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
     let mut count = 0usize;
@@ -120,7 +121,13 @@ async fn connection<S, F, I: AsyncRead + AsyncWrite + Drop + 'static>(mut stream
         let mut again = false;
         let mut legacy = false;
         let mut response = match timeout(10000, read_next(&mut stream, &mut input)).await {
-            Ok(Ok(request)) => {
+            Ok(Ok(mut request)) => {
+                if let Err(_) = info.insert_into(&mut request) {
+                    let mut failed = Response::error(Status::Internal).for_method(request.method());
+                    if request.is_http_10() { failed.use_http_10(); }
+                    timeout(10000, reply(&mut stream, &failed)).await;
+                    return;
+                }
                 legacy = request.is_http_10();
                 let method = request.method();
                 let persistent = request.keep_alive() && count < 100;
@@ -151,10 +158,10 @@ use rokio::task::JoinSet;
 // from a shutdown future fit in one Rokio wait set.
 const LIMIT: usize = 12;
 
-async fn accept_loop<S, F, L: Listener>(listener: &L, service: &Service<S, F>, jobs: &mut JoinSet<()>,
+async fn accept_loop<L: Listener, M: MakeService<L::Addr>>(listener: &L, factory: &M, jobs: &mut JoinSet<()>,
     stop: &mpsc::Sender<'static, u8, 1>)
-    -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+    -> Result<(), isize> {
+    let service = factory.service();
     if let Err(e) = service.validate() { return Err(e); }
     loop {
         if jobs.len() == LIMIT {
@@ -173,23 +180,21 @@ async fn accept_loop<S, F, L: Listener>(listener: &L, service: &Service<S, F>, j
                 rokio::future::Either::Second(stream) => stream,
             }
         };
-        let stream = match incoming { Ok((s, _)) => s, Err(e) => return Err(e) };
-        if let Err(e) = jobs.spawn(connection(stream, service.copy(), stop.clone())) { return Err(e); }
+        let (stream, addr) = match incoming { Ok(pair) => pair, Err(e) => return Err(e) };
+        if let Err(e) = jobs.spawn(connection(stream, service.copy(), factory.connect_info(addr), stop.clone())) { return Err(e); }
         rokio::task::yield_now().await;
     }
 }
 
-pub async fn serve<S, F, L: Listener>(listener: &L, service: Service<S, F>) -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static {
+pub async fn serve<L: Listener, M: MakeService<L::Addr> + Drop>(listener: &L, service: M) -> Result<(), isize> {
     let mut jobs = JoinSet::new();
     let (stop, _live) = match mpsc::owned_channel::<u8, 1>() { Ok(pair) => pair, Err(e) => return Err(e) };
     accept_loop(listener, &service, &mut jobs, &stop).await
 }
 
-pub async fn serve_with_graceful_shutdown<S, F, G, L: Listener>(listener: &L, service: Service<S, F>, shutdown: G)
+pub async fn serve_with_graceful_shutdown<L: Listener, M: MakeService<L::Addr> + Drop, G>(listener: &L, service: M, shutdown: G)
     -> Result<(), isize>
-    where S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
-          G: Future<Output = ()> + Drop {
+    where G: Future<Output = ()> + Drop {
     let mut jobs = JoinSet::new();
     let (stop, mut live) = match mpsc::owned_channel::<u8, 1>() { Ok(pair) => pair, Err(e) => return Err(e) };
     match rokio::future::select(shutdown, accept_loop(listener, &service, &mut jobs, &stop), true).await {

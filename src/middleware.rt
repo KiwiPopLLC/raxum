@@ -154,3 +154,60 @@ impl Router {
         }
     }
 }
+
+use crate::extract::{ConnectInfo, connect_info::Connected};
+use core::any::Any;
+
+pub struct IntoMakeServiceWithConnectInfo<S, F, C> { service: Service<S, F>, marker: [C; 0] }
+impl<S: Drop, F, C: Drop> Drop for IntoMakeServiceWithConnectInfo<S, F, C> { fn drop(&mut self) {} }
+
+impl<S, F> Service<S, F> {
+    pub fn into_make_service(self) -> Self { self }
+    pub fn into_make_service_with_connect_info<C>(self) -> IntoMakeServiceWithConnectInfo<S, F, C> {
+        IntoMakeServiceWithConnectInfo { service: self, marker: [] }
+    }
+}
+impl Router {
+    pub fn into_make_service(self) -> Service<(), Unhandled> { self.into_service() }
+    pub fn into_make_service_with_connect_info<C>(self) -> IntoMakeServiceWithConnectInfo<(), Unhandled, C> {
+        self.into_service().into_make_service_with_connect_info::<C>()
+    }
+}
+
+pub trait RequestInfo {
+    fn insert_into(&self, request: &mut Request) -> Result<(), isize>;
+}
+impl RequestInfo for () {
+    fn insert_into(&self, _: &mut Request) -> Result<(), isize> { Ok(()) }
+}
+impl<C: Any + Copy + Drop> RequestInfo for ConnectInfo<C> {
+    fn insert_into(&self, request: &mut Request) -> Result<(), isize> {
+        match request.extensions_mut().insert(*self) { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+}
+
+pub trait MakeService<A> {
+    type State: Copy + Drop + 'static;
+    type Output: Future<Output = Response> + Drop + 'static;
+    type Info: RequestInfo + Drop + 'static;
+    fn service(&self) -> &Service<Self::State, Self::Output>;
+    fn connect_info(&self, addr: A) -> Self::Info;
+}
+
+impl<A: Drop, S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static>
+    MakeService<A> for Service<S, F> {
+    type State = S;
+    type Output = F;
+    type Info = ();
+    fn service(&self) -> &Service<S, F> { self }
+    fn connect_info(&self, _: A) {}
+}
+
+impl<A, S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
+    C: Any + Copy + Drop + Connected<A>> MakeService<A> for IntoMakeServiceWithConnectInfo<S, F, C> {
+    type State = S;
+    type Output = F;
+    type Info = ConnectInfo<C>;
+    fn service(&self) -> &Service<S, F> { &self.service }
+    fn connect_info(&self, addr: A) -> ConnectInfo<C> { ConnectInfo(C::connect_info(addr)) }
+}

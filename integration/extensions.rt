@@ -1,0 +1,70 @@
+use core::Option::{self, Some, None};
+use raxum::{Extension, Request, Response, Status};
+use raxum::extract::{ConnectInfo, connect_info::{Connected, MockConnectInfo}};
+use rokio::net::unix;
+
+#[derive(Copy, Drop)]
+pub struct Peer(bool);
+
+impl Connected<unix::SocketAddr> for Peer {
+    fn connect_info(addr: unix::SocketAddr) -> Peer { Peer(addr.is_unnamed()) }
+}
+
+pub fn check_peer(req: &Request) -> Result<(), Response> {
+    match req.extract_parts::<ConnectInfo<Peer>>() {
+        Ok(ConnectInfo(Peer(true))) => Ok(()),
+        _ => Err(Response::error(Status::Internal)),
+    }
+}
+
+pub fn run() -> u8 {
+    let mut req = Request::new();
+    match req.extract_parts::<Extension<u32>>() { Err(Status::Internal) => {}, _ => return 151 }
+    match req.extract_parts::<Option<Extension<u32>>>() { Ok(None) => {}, _ => return 152 }
+    match req.extract_parts::<ConnectInfo<u32>>() { Err(Status::Internal) => {}, _ => return 153 }
+    if let Err(_) = req.extensions_mut().insert(MockConnectInfo(32u32)) { return 154; }
+    match req.extract_parts::<ConnectInfo<u32>>() { Ok(ConnectInfo(32)) => {}, _ => return 155 }
+    if let Err(_) = req.extensions_mut().insert(ConnectInfo(42u32)) { return 156; }
+    match req.extract_parts::<ConnectInfo<u32>>() { Ok(ConnectInfo(42)) => {}, _ => return 157 }
+    match req.extract_parts::<ConnectInfo<i32>>() { Err(Status::Internal) => {}, _ => return 158 }
+    match req.extensions_mut().insert(7u32) { Ok(None) => {}, _ => return 159 }
+    match req.extensions_mut().get_mut::<u32>() { Some(v) => *v += 1, _ => return 160 }
+    match req.extract_parts::<Extension<u32>>() { Ok(Extension(8)) => {}, _ => return 161 }
+    match req.extract_parts::<Option<Extension<u32>>>() { Ok(Some(Extension(8))) => {}, _ => return 162 }
+    let values = req.extensions_mut();
+    if let Err(_) = values.insert([0u8; 1]) { return 163; }
+    if let Err(_) = values.insert([0u8; 2]) { return 164; }
+    if let Err(_) = values.insert([0u8; 3]) { return 165; }
+    if let Err(_) = values.insert([0u8; 4]) { return 166; }
+    if let Err(_) = values.insert([9u8; 4096]) { return 167; }
+    match values.insert(5u8) { Err(-28) => {}, _ => return 168 }
+    match values.insert(10u32) { Ok(Some(8)) => {}, _ => return 169 }
+    match values.remove::<ConnectInfo<u32>>() { Some(ConnectInfo(42)) => {}, _ => return 170 }
+    match values.get::<[u8; 4096]>() { Some(v) => if v[4095] != 9 { return 171; }, _ => return 172 }
+    match values.insert([0u8; 4097]) { Err(-75) => {}, _ => return 173 }
+    if values.len() != 7 { return 174; }
+    values.clear();
+    if !values.is_empty() { return 175; }
+    ownership()
+}
+
+use rokio::sync::oneshot::{owned_channel, Receiver};
+
+fn ownership() -> u8 {
+    let (tx, rx) = match owned_channel::<u8>() { Ok(v) => v, _ => return 179 };
+    let (other, replacement) = match owned_channel::<u8>() { Ok(v) => v, _ => return 180 };
+    {
+        let mut req = Request::new();
+        let values = req.extensions_mut();
+        if let Err(_) = values.insert(rx) { return 181; }
+        let first = match values.insert(replacement) { Ok(Some(v)) => v, _ => return 182 };
+        if tx.is_closed() || other.is_closed() { return 183; }
+        let second = match values.remove::<Receiver<'static, u8>>() { Some(v) => v, _ => return 184 };
+        if other.is_closed() { return 185; }
+        if let Err(_) = values.insert(first) { return 186; }
+        values.clear();
+        if !tx.is_closed() || other.is_closed() { return 187; }
+        if let Err(_) = values.insert(second) { return 188; }
+    }
+    if other.is_closed() { 0 } else { 189 }
+}

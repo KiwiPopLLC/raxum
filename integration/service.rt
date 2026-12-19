@@ -1,3 +1,4 @@
+mod extensions;
 //! State, layer order, multiple slow clients and draining on shutdown.
 mod services;
 mod body;
@@ -128,6 +129,7 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let n = extensions::run(); if n != 0 { return n; }
     let n = services::run().await; if n != 0 { return n; }
     let bodies = body::run().await; if bodies != 0 { return bodies; }
     let limited = limits().await;
@@ -159,10 +161,22 @@ fn mounted(m: &raxum::routing::MatchedPath<'_>) -> Response {
     }
 }
 
+fn peer(m: &raxum::routing::MatchedPath<'_>) -> Response {
+    match m.request().extract_parts::<raxum::extract::ConnectInfo<SocketAddr>>() {
+        Ok(info) => {
+            let port = info.0.port();
+            Response::builder().body(&[(port >> 8) as u8, port as u8], 2)
+        }
+        Err(e) => Response::error(e),
+    }
+}
+
 async fn exercise(listener: TcpListener) -> u8 {
     let app = Router::new().route(b"/", get(1)).nest_service(b"/api/{id}", mounted)
+        .route_service(b"/peer", peer)
         .with_state(42u32).handler(handle)
-        .layer(from_fn(gate)).layer(map_response(rewrite));
+        .layer(from_fn(gate)).layer(map_response(rewrite))
+        .into_make_service_with_connect_info::<SocketAddr>();
     let address = match listener.local_addr() { Ok(a) => a, Err(_) => return 12 };
     let mut storage = oneshot::Storage::new();
     let (tx, rx) = match oneshot::channel(&mut storage) { Ok(pair) => pair, Err(_) => return 13 };
@@ -196,6 +210,16 @@ async fn expect<const N: usize>(stream: &mut TcpStream, data: &[u8; N]) -> bool 
 
 async fn pipeline(address: SocketAddr) -> u8 {
     let mut stream = match TcpStream::connect(address).await { Ok(s) => s, Err(_) => return 30 };
+    let port = match stream.local_addr() { Ok(a) => a.port(), _ => return 176 };
+    let mut i = 0usize;
+    while i < 2 {
+        if !write(&mut stream, b"GET /peer HTTP/1.1\r\nX-Mode: open\r\nX-Forwarded-For: 10.0.0.1\r\n\r\n").await { return 177; }
+        let mut reply = *b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx";
+        reply[38] = (port >> 8) as u8;
+        reply[39] = port as u8;
+        if !expect(&mut stream, &reply).await { return 178; }
+        i += 1;
+    }
     // A service and the regular async handler share a persistent socket.
     let mounted = b"HEAD /api/1?x=3 HTTP/1.1\r\nX-Mode: open\r\n\r\nPATCH /api/2/p%2Fx?q=3 HTTP/1.1\r\nX-Mode: open\r\n\r\n";
     if !write(&mut stream, mounted).await { return 139; }
@@ -299,6 +323,7 @@ async fn unix_service() -> u8 {
     let listener = match listener.limit_connections(2) { Ok(l) => l, _ => return 82 };
     let addr = match listener.local_addr() { Ok(a) => a, _ => return 79 };
     let app = Router::new().route(b"/", get(1)).with_state(42u32).handler(handle);
+    let app = app.layer(from_fn(extensions::check_peer)).into_make_service_with_connect_info::<extensions::Peer>();
     let mut storage = oneshot::Storage::new();
     let (tx, rx) = match oneshot::channel(&mut storage) { Ok(pair) => pair, Err(_) => return 80 };
     let server = raxum_rokio::serve_with_graceful_shutdown(&listener, app, stop(rx));
