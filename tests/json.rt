@@ -273,6 +273,7 @@ ravel::record! {
 }
 
 fn paths() -> u8 {
+    let rc = detailed_paths(); if rc != 0 { return rc; }
     let page: Result<PageCaptures, Status> = capture(b"/b/{p}/{q}", b"GET /b/4/5 HTTP/1.1\r\n\r\n");
     match page { Ok(PageCaptures(4, 0, 5)) => {}, _ => return 123 }
     let short: Result<PageCaptures, Status> = capture(b"/a/{p}", b"GET /a/4 HTTP/1.1\r\n\r\n");
@@ -592,4 +593,55 @@ fn form_errors() -> u8 {
     match Query::<Filter>::try_from_uri_detailed(&ok) {
         Ok(Query(v)) => if v.count == 3 && v.enabled { 0 } else { 235 }, _ => 236,
     }
+}
+
+fn reject_path<T: Deserialize + Drop, const N: usize, const M: usize>(
+    pattern: &[u8; N], wire: &[u8; M]
+) -> Result<raxum_json::FailedToDeserializePathParams, ()> {
+    let router = raxum::Router::new().route(pattern, raxum::routing::get(1));
+    let mut req = Request::new();
+    match req.push(wire, M) { Ok(true) => {}, _ => return Err(()) }
+    let route = match router.recognize(&req) { Ok(m) => m, _ => return Err(()) };
+    match Path::<T>::from_matched_detailed(&route) {
+        Err(raxum_json::PathRejection::FailedToDeserializePathParams(e)) => Ok(e),
+        _ => Err(()),
+    }
+}
+
+fn detailed_paths() -> u8 {
+    use raxum_json::PathErrorKind;
+    let pattern = b"/{page}/{name}";
+    let wire = b"GET /2%2F5/book HTTP/1.1\r\n\r\n";
+    let named = match reject_path::<Pair, _, _>(pattern, wire) { Ok(e) => e, _ => return 140 };
+    match named.kind() {
+        PathErrorKind::ParseErrorAtKey { key, value, expected_type } => {
+            if !text(key, b"page") || !text(value, b"2/5") || expected_type.len() != 2 { return 141; }
+        }
+        _ => return 142,
+    }
+    let tuple = match reject_path::<(u8, bool), _, _>(pattern, wire) { Ok(e) => e, _ => return 143 };
+    match tuple.into_kind() {
+        PathErrorKind::ParseErrorAtIndex { index: 0, value, .. } => if !text(&value, b"2/5") { return 144; },
+        _ => return 145,
+    }
+    let count = match reject_path::<bool, _, _>(pattern, wire) { Ok(e) => e, _ => return 146 };
+    if count.status().as_u16() != 500 || count.body_text().len() < 128 { return 147; }
+    match count.into_kind() {
+        PathErrorKind::WrongNumberOfParameters { expected: 1, got: 2 } => {}, _ => return 148,
+    }
+    let invalid = match reject_path::<u8, _, _>(pattern, b"GET /1/b%FF HTTP/1.1\r\n\r\n") {
+        Ok(e) => e, _ => return 149,
+    };
+    match invalid.source { ravel::Error::InvalidUtf8(1) => {}, _ => return 150 }
+    let entries: Result<ravel::Sequence<(ravel::Text, ravel::Text), 2>, Status> = capture(pattern, wire);
+    let pairs = match entries { Ok(v) => v, _ => return 151 };
+    match pairs.get(0) {
+        Ok((key, value)) => if !text(key, b"page") || !text(value, b"2/5") { return 152; },
+        _ => return 153,
+    }
+    match pairs.get(1) {
+        Ok((key, value)) => if !text(key, b"name") || !text(value, b"book") { return 154; },
+        _ => return 155,
+    }
+    0
 }

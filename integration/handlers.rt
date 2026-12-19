@@ -53,6 +53,13 @@ async fn submit(cfg: State<Config>, data: Form<Data>) -> Form<Data> {
     Form(Data { n: data.0.n + cfg.0.base })
 }
 
+async fn optional_id(id: core::Option<Path<u8>>) -> u16 {
+    match id { core::Option::None => 204, core::Option::Some(Path(7)) => 201, _ => 404 }
+}
+async fn catch_path(id: Result<Path<u8>, raxum_json::PathRejection>) -> u16 {
+    match id { Err(_) => 409, Ok(_) => 200 }
+}
+
 async fn read(id: Path<u32>) -> Json<Data> { Json(Data { n: id.0 }) }
 
 async fn search(q: Query<Data>) -> Result<Json<Data>, Status> {
@@ -69,6 +76,8 @@ raxum::handlers! {
         6 => submit(state, form),
         7 => read(id),
         8 => search(query),
+        9 => optional_id(id),
+        10 => catch_path(id),
     }
 }
 
@@ -79,6 +88,9 @@ fn routes() -> Router {
         .route(b"/maybe", post(4))
         .route(b"/caught", post(5))
         .route(b"/submit", post(6))
+        .route(b"/optional", get(9))
+        .route(b"/optional/{id}", get(9))
+        .route(b"/catch/{id}", get(10))
         .route(b"/search", get(8));
     Router::new().route(b"/", get(3)).nest(b"/api", api)
 }
@@ -104,6 +116,11 @@ async fn check<const N: usize, const M: usize>(wire: &[u8; N], code: u16, tail: 
 }
 
 async fn checks() -> u8 {
+    if !check(b"GET /api/optional HTTP/1.1\r\n\r\n", 204, b"").await { return 31; }
+    if !check(b"GET /api/optional/7 HTTP/1.1\r\n\r\n", 201, b"").await { return 32; }
+    if !check(b"GET /api/optional/256 HTTP/1.1\r\n\r\n", 400, b"Invalid URL: Cannot parse `256` to a `u8`").await { return 33; }
+    if !check(b"GET /api/catch/256 HTTP/1.1\r\n\r\n", 409, b"").await { return 34; }
+    if !check(b"GET /api/catch/3 HTTP/1.1\r\n\r\n", 200, b"").await { return 35; }
     let rc = boundary().await; if rc != 0 { return rc; }
     if !check(b"GET / HTTP/1.1\r\n\r\n", 200, b"\r\n\r\nok").await { return 1; }
     if !check(b"HEAD / HTTP/1.1\r\n\r\n", 200, b"\r\n\r\n").await { return 2; }

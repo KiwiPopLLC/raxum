@@ -19,6 +19,43 @@ pub trait FromHandler<'a, S, M> {
     fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response>;
 }
 
+/// Extractors that need the router's selected pattern and captures.
+pub trait FromMatchedParts<'a> {
+    type Rejection: IntoResponse;
+    fn from_matched_parts(route: &MatchedPath<'a>) -> Result<Self, Self::Rejection>;
+}
+
+pub struct Captures {}
+pub struct CaptureResult {}
+impl PartsOnly for Captures {}
+impl PartsOnly for CaptureResult {}
+
+impl<'a, S, T: FromMatchedParts<'a>> FromHandler<'a, S, Captures> for T {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        match T::from_matched_parts(route) { Ok(v) => Ok(v), Err(e) => Err(e.into_response()) }
+    }
+}
+
+impl<'a, S, T: FromMatchedParts<'a>> FromHandler<'a, S, CaptureResult> for Result<T, T::Rejection> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        Ok(T::from_matched_parts(route))
+    }
+}
+
+pub struct OptionalParts {}
+impl PartsOnly for OptionalParts {}
+
+/// Optional extractors decide which failures represent absence.
+pub trait OptionalFromHandler<'a, S> {
+    fn optional(route: &MatchedPath<'a>, state: &S) -> Result<core::Option<Self>, Response>;
+}
+
+impl<'a, S, T: OptionalFromHandler<'a, S>> FromHandler<'a, S, OptionalParts> for core::Option<T> {
+    fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {
+        T::optional(route, state)
+    }
+}
+
 impl<'a, S, T: FromRequestParts<'a>> FromHandler<'a, S, Parts> for T
     where T::Rejection: IntoResponse {
     fn from_handler(route: &MatchedPath<'a>, state: &S) -> Result<Self, Response> {

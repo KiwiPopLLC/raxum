@@ -115,6 +115,8 @@ impl<'a, T: Deserialize> raxum::extract::OptionalFromRequest<'a> for Json<T> {
 
 mod form_error;
 pub use form_error::{QueryRejection, FormRejection, FormError, FormReason};
+mod path_error;
+pub use path_error::{PathRejection, PathErrorKind, FailedToDeserializePathParams, PathRejectionText};
 mod urlencoded;
 pub use urlencoded::{Form, Path, Query};
 

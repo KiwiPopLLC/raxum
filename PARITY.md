@@ -66,7 +66,25 @@ using a loopback echo handler with the same limits. Both servers handled
 close. Both rejected five invalid upgrades and twelve invalid messages.
 See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.rt).
 
+## Path extraction
+
+The [path extractor](https://github.com/tokio-rs/axum/tree/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/extract/path)
+and the Ravel adapter agreed on HTTP status and rejection body bytes
+in 6,084 cases across 507 URLs. Targets included integers, booleans,
+characters, unit, optional extraction, a named struct, a tuple, lists
+and ordered name/value pairs. Inputs included invalid UTF-8, literal
+plus signs, percent escapes, 128-byte captures and incorrect counts.
+The [extractor tests](tests/json.rt) also check decoded pair values,
+error metadata and the underlying UTF-8 offset. The [handler tests](integration/handlers.rt)
+include optional capture extraction and custom rejection handling.
+
 ## Remaining differences
+
+* Path capture names and decoded values fit 128 bytes each. The path
+  document holds 4096 bytes. Custom types and unsupported nested shapes
+  can return a generic rejection or a different status. Aliases and
+  several invalid fields can change which key appears in a diagnostic.
+  Floating point parsing follows Ravel's numeric grammar.
 
 * Routing uses bounded route tables. Automatic argument extraction uses
   a dispatcher with explicit IDs and argument counts. Extractors run

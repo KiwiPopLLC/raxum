@@ -1,0 +1,172 @@
+//! Path conversion errors own their decoded captures so callers can
+//! inspect them after the request and the temporary document are gone.
+use ravel::{Text, Error};
+use raxum::{Status, Response, response::IntoResponse};
+use crate::form_error::Cursor;
+
+#[derive(Copy, Drop)]
+pub(crate) enum Hint {
+    Unknown,
+    Count(usize),
+    Scalar(&'static str, Text),
+    Missing(Text),
+}
+
+#[derive(Drop)]
+pub enum PathErrorKind {
+    WrongNumberOfParameters { got: usize, expected: usize },
+    InvalidUtf8InPathParam { key: Text },
+    ParseError { value: Text, expected_type: &'static str },
+    ParseErrorAtKey { key: Text, value: Text, expected_type: &'static str },
+    ParseErrorAtIndex { index: usize, value: Text, expected_type: &'static str },
+    MissingField(Text),
+    Message,
+}
+
+#[derive(Drop)]
+pub struct FailedToDeserializePathParams {
+    kind: PathErrorKind,
+    pub source: Error,
+}
+
+#[derive(Drop)]
+pub enum PathRejection {
+    FailedToDeserializePathParams(FailedToDeserializePathParams),
+    Capture(Status),
+}
+
+impl PathRejection {
+    pub(crate) fn invalid(key: Text, at: usize) -> Self {
+        Self::FailedToDeserializePathParams(FailedToDeserializePathParams {
+            kind: PathErrorKind::InvalidUtf8InPathParam { key },
+            source: Error::InvalidUtf8(at),
+        })
+    }
+
+    pub(crate) fn decode(cursor: &Cursor, got: usize, error: Error) -> Self {
+        let detail = cursor.failure(error);
+        let kind = match (cursor.hint(), &detail.source) {
+            (Hint::Count(expected), Error::Index) => PathErrorKind::WrongNumberOfParameters { got, expected },
+            (Hint::Missing(name), Error::MissingKey) => PathErrorKind::MissingField(name),
+            (Hint::Scalar(value_type, value), _) => {
+                if let core::Option::Some(index) = detail.index {
+                    PathErrorKind::ParseErrorAtIndex { index, value, expected_type: value_type }
+                } else if let core::Option::Some(key) = detail.field {
+                    PathErrorKind::ParseErrorAtKey { key, value, expected_type: value_type }
+                } else {
+                    PathErrorKind::ParseError { value, expected_type: value_type }
+                }
+            }
+            _ => PathErrorKind::Message,
+        };
+        Self::FailedToDeserializePathParams(FailedToDeserializePathParams { kind, source: detail.source })
+    }
+
+    pub fn status(&self) -> Status {
+        match self {
+            Self::FailedToDeserializePathParams(e) => e.status(),
+            Self::Capture(Status::TooLarge) => Status::TooLarge,
+            Self::Capture(Status::Internal) => Status::Internal,
+            Self::Capture(_) => Status::BadRequest,
+        }
+    }
+
+    pub fn body_text(&self) -> PathRejectionText {
+        match self {
+            Self::FailedToDeserializePathParams(e) => e.body_text(),
+            Self::Capture(_) => {
+                let mut out = PathRejectionText::new();
+                out.push(b"Failed to extract path parameters");
+                out
+            }
+        }
+    }
+}
+
+// Two 128-byte captures, a primitive name and fixed explanatory text.
+#[derive(Drop)]
+pub struct PathRejectionText { bytes: [u8; 384], len: usize }
+
+impl PathRejectionText {
+    fn new() -> Self { Self { bytes: [0u8; 384], len: 0 } }
+    pub fn as_bytes(&self) -> &[u8; 384] { &self.bytes }
+    pub fn len(&self) -> usize { self.len }
+    fn byte(&mut self, b: u8) {
+        if self.len < 384 { self.bytes[self.len] = b; self.len += 1; }
+    }
+    fn push<const N: usize>(&mut self, bytes: &[u8; N]) {
+        let mut i = 0usize;
+        while i < N { self.byte(bytes[i]); i += 1; }
+    }
+    fn decimal(&mut self, n: usize) {
+        if n >= 10 { self.decimal(n / 10); }
+        self.byte(48 + (n % 10) as u8);
+    }
+    fn quoted(&mut self, t: &Text) {
+        self.byte(96);
+        let mut i = 0usize;
+        while i < t.len() { self.byte(t.bytes()[i]); i += 1; }
+        self.byte(96);
+    }
+    fn conversion(&mut self, value: &Text, name: &str) {
+        self.quoted(value);
+        self.push(b" to a `");
+        let mut i = 0usize;
+        while i < name.len() { self.byte(name.as_bytes()[i]); i += 1; }
+        self.byte(96);
+    }
+}
+
+impl FailedToDeserializePathParams {
+    pub fn kind(&self) -> &PathErrorKind { &self.kind }
+    pub fn into_kind(self) -> PathErrorKind { self.kind }
+    pub fn status(&self) -> Status {
+        match &self.kind {
+            PathErrorKind::WrongNumberOfParameters { .. } => Status::Internal,
+            _ => Status::BadRequest,
+        }
+    }
+    pub fn body_text(&self) -> PathRejectionText {
+        let mut out = PathRejectionText::new();
+        if let PathErrorKind::WrongNumberOfParameters { got, expected } = &self.kind {
+            out.push(b"Wrong number of path arguments for `Path`. Expected ");
+            out.decimal(*expected);
+            out.push(b" but got ");
+            out.decimal(*got);
+            if *expected == 1 {
+                out.push(b". Note that multiple parameters must be extracted with a tuple `Path<(_, _)>` or a struct `Path<YourParams>`");
+            }
+            return out;
+        }
+        out.push(b"Invalid URL: ");
+        match &self.kind {
+            PathErrorKind::InvalidUtf8InPathParam { key } => {
+                out.push(b"Invalid UTF-8 in "); out.quoted(key);
+            }
+            PathErrorKind::ParseError { value, expected_type } => {
+                out.push(b"Cannot parse "); out.conversion(value, expected_type);
+            }
+            PathErrorKind::ParseErrorAtKey { key, value, expected_type } => {
+                out.push(b"Cannot parse "); out.quoted(key);
+                out.push(b" with value "); out.conversion(value, expected_type);
+            }
+            PathErrorKind::ParseErrorAtIndex { index, value, expected_type } => {
+                out.push(b"Cannot parse value at index "); out.decimal(*index);
+                out.push(b" with value "); out.conversion(value, expected_type);
+            }
+            PathErrorKind::MissingField(name) => { out.push(b"missing field "); out.quoted(name); }
+            _ => out.push(b"Failed to deserialize path parameters"),
+        }
+        out
+    }
+}
+
+impl IntoResponse for PathRejectionText {
+    fn into_response(self) -> Response { Response::text(&self.bytes, self.len) }
+}
+impl IntoResponse for PathRejection {
+    fn into_response(self) -> Response { (self.status().as_u16(), self.body_text()).into_response() }
+}
+impl IntoResponse for FailedToDeserializePathParams {
+    fn into_response(self) -> Response { (self.status().as_u16(), self.body_text()).into_response() }
+}

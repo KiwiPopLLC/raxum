@@ -25,17 +25,25 @@ pub(crate) struct Cursor {
     field: core::UnsafeCell<core::Option<Text>>,
     index: core::UnsafeCell<core::Option<usize>>,
     reason: core::UnsafeCell<FormReason>,
+    path: core::UnsafeCell<crate::path_error::Hint>,
 }
 
 impl Cursor {
     pub(crate) fn new() -> Self {
-        Cursor { field: core::UnsafeCell::new(None), index: core::UnsafeCell::new(None),
+        Cursor { path: core::UnsafeCell::new(crate::path_error::Hint::Unknown),
+            field: core::UnsafeCell::new(None), index: core::UnsafeCell::new(None),
             reason: core::UnsafeCell::new(FormReason::Other) }
     }
+    pub(crate) fn path(&self, hint: crate::path_error::Hint) { unsafe { *self.path.get() = hint; } }
+    pub(crate) fn hint(&self) -> crate::path_error::Hint { unsafe { *self.path.get() } }
     pub(crate) fn key<const N: usize>(&self, bytes: &[u8; N], len: usize) {
         let key = match Text::from_bytes(bytes, len) { Ok(t) => Some(t), Err(_) => None };
         unsafe { *self.field.get() = key; *self.index.get() = None; }
         self.reason(FormReason::Other);
+    }
+    pub(crate) fn unkeyed(&self) {
+        unsafe { *self.field.get() = None; *self.index.get() = None; }
+        self.path(crate::path_error::Hint::Unknown);
     }
     pub(crate) fn element(&self, i: usize) {
         unsafe { *self.index.get() = Some(i); }

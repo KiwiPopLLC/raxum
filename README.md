@@ -606,6 +606,29 @@ Ravel. Captures are split before percent decoding. A literal plus stays
 a plus and invalid percent escapes stay literal. The older single-name
 `matched.path` helper retains its strict percent checks.
 
+Use `Path::<T>::from_matched_detailed` to keep the `PathRejection`.
+For a `FailedToDeserializePathParams` rejection, call `kind()` to
+borrow the `PathErrorKind` or `into_kind()` to take it. The `source`
+field retains the underlying Ravel error. Both the inner error and the
+rejection expose `status()` and `body_text()`. The text fits 384 bytes.
+The ordinary handler rejection includes decoded values in plain text.
+For paths with sensitive values, accept the result in your handler
+and return a generic response.
+
+```rattle
+async fn check_id(input: Result<Path<u8>, raxum_json::PathRejection>) -> u16 {
+    match input { Ok(_) => 200, Err(e) => e.status().as_u16() }
+}
+```
+
+A handler taking `core::Option<Path<u8>>` can serve both `/items` and
+`/items/{id}`. Use `Path::<u8>::optional_from_matched` for the same
+behavior outside a handler. Only a count mismatch with zero captures
+produces `None`. Malformed input still fails. A target that accepts zero
+captures, such as `()`, can succeed with `Some`. To read ordered names
+and values together use `Path<ravel::Sequence<(ravel::Text, u8), 8>>`
+with a suitable element type and capacity.
+
 Typed extraction rejects invalid UTF-8 and invalid values with 400.
 A scalar, tuple or tuple struct with the wrong capture count yields 500.
 Tuple structs count fields read from the path before decoding values.
