@@ -1,4 +1,4 @@
-core ../rokio/bootstrap/core/lib.rt
+core ../rattle/rattle/library/core/src/lib.rt
 raxum src/lib.rt core
 ravel ../ravel/src/lib.rt core
 ravel_json ../ravel-json/src/lib.rt core ravel
