@@ -455,3 +455,40 @@ impl Router {
         Ok(MatchedPath { handler, route, request: req })
     }
 }
+
+/// Ordered route captures. Split first so that %2F remains part of its
+/// original segment and catch-all values preserve intermediate slashes.
+#[derive(Drop)]
+pub struct PathParams<'a> { route: &'a Route, req: &'a Request, i: usize, j: usize }
+
+impl<'a> MatchedPath<'a> {
+    pub fn path_params(&self) -> PathParams<'a> {
+        PathParams { route: self.route, req: self.request, i: 1, j: self.request.start + 1 }
+    }
+}
+
+impl<'a> PathParams<'a> {
+    pub fn next(&mut self) -> Result<core::Option<(Param, Param)>, Status> {
+        while self.i <= self.route.len {
+            let i = self.i;
+            let j = self.j;
+            let a = segment(&self.route.pattern, i, self.route.len);
+            let b = segment(&self.req.bytes, j, self.req.end);
+            self.i = a + 1;
+            self.j = b + 1;
+            if i < a && self.route.pattern[i] == 123 {
+                let tail = self.route.pattern[i + 1] == 42;
+                let start = if tail { i + 2 } else { i + 1 };
+                let key = match Param::raw(&self.route.pattern, start, a - 1) {
+                    Ok(k) => k, Err(e) => return Err(e),
+                };
+                let end = if tail { self.req.end } else { b };
+                let value = match Param::decode_bytes(self.req, j, end, false, true) {
+                    Ok(v) => v, Err(e) => return Err(e),
+                };
+                return Ok(core::Option::Some((key, value)));
+            }
+        }
+        Ok(core::Option::None)
+    }
+}

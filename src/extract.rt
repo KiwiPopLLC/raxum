@@ -31,17 +31,21 @@ impl Param {
     }
 
     pub(crate) fn decode(req: &Request, from: usize, end: usize, form: bool) -> Result<Param, Status> {
+        Param::decode_bytes(req, from, end, form, false)
+    }
+
+    pub(crate) fn decode_bytes(req: &Request, from: usize, end: usize, form: bool, literal_percent: bool) -> Result<Param, Status> {
         let mut i = from;
         let mut out = Param { bytes: [0u8; 128], len: 0 };
         while i < end {
             let mut b = req.bytes[i];
             if b == b'%' {
-                if end - i < 3 { return Err(Status::BadRequest); }
-                let high = nibble(req.bytes[i + 1]);
-                let low = nibble(req.bytes[i + 2]);
-                if high >= 16 || low >= 16 { return Err(Status::BadRequest); }
-                b = high * 16 + low;
-                i += 2;
+                let high = if end - i >= 3 { nibble(req.bytes[i + 1]) } else { 16 };
+                let low = if end - i >= 3 { nibble(req.bytes[i + 2]) } else { 16 };
+                if high < 16 && low < 16 {
+                    b = high * 16 + low;
+                    i += 2;
+                } else if !literal_percent { return Err(Status::BadRequest); }
             } else if form && b == b'+' {
                 b = 32;
             }

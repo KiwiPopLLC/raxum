@@ -108,4 +108,4 @@ impl<'a, T: Deserialize> raxum::extract::OptionalFromRequest<'a> for Json<T> {
 }
 
 mod urlencoded;
-pub use urlencoded::{Form, Query};
+pub use urlencoded::{Form, Path, Query};

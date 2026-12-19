@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let rc = paths(); if rc != 0 { return rc; }
     if !untagged(b"7", 200) || !untagged(b"{\"id\":7}", 200) { return 79; }
     if !untagged(b"false", 422) || !untagged(b"[", 400) { return 80; }
     let url = forms();
@@ -239,4 +240,45 @@ ravel::record! {
 ravel::record! {
     #[ravel(deny_unknown_fields)]
     struct Checked { #[ravel(rename = "key", alias = "id")] id: Identifier }
+}
+
+use raxum_json::Path;
+#[derive(Deserialize, Drop)]
+struct Pair { name: ravel::Text, page: u8 }
+
+fn capture<T: Deserialize + Drop, const N: usize, const M: usize>(
+    pattern: &[u8; N], wire: &[u8; M],
+) -> Result<T, Status> {
+    let router = raxum::Router::new().route(pattern, raxum::routing::get(1));
+    let mut req = Request::new();
+    match req.push(wire, M) { Ok(true) => {}, _ => return Err(Status::Internal) }
+    let route = match router.recognize(&req) { Ok(m) => m, Err(e) => return Err(e) };
+    match Path::<T>::from_matched(&route) { Ok(Path(t)) => Ok(t), Err(e) => Err(e) }
+}
+
+fn text<const N: usize>(v: &ravel::Text, expected: &[u8; N]) -> bool {
+    match ravel::Text::from_bytes(expected, N) { Ok(t) => t.same(v), _ => false }
+}
+
+fn paths() -> u8 {
+    let a: Result<Pair, Status> = capture(b"/a/{page}/{name}", b"GET /a/007/a+b%2Fc HTTP/1.1\r\n\r\n");
+    match a { Ok(p) => if p.page != 7 || !text(&p.name, b"a+b/c") { return 101; }, _ => return 102 }
+    let b: Result<(u8, ravel::Text), Status> = capture(b"/b/{page}/{name}", b"GET /b/7/a%20b HTTP/1.1\r\n\r\n");
+    match b { Ok((7, name)) => if !text(&name, b"a b") { return 103; }, _ => return 104 }
+    let c: Result<Pair, Status> = capture(b"/a/{page}/{name}", b"GET /a/256/x HTTP/1.1\r\n\r\n");
+    match c { Err(Status::BadRequest) => {}, _ => return 105 }
+    let d: Result<(u8, ravel::Text), Status> = capture(b"/b/{page}/{name}", b"GET /b/1/%FF HTTP/1.1\r\n\r\n");
+    match d { Err(Status::BadRequest) => {}, _ => return 106 }
+    let e: Result<u32, Status> = capture(b"/c/{id}", b"GET /c/002 HTTP/1.1\r\n\r\n");
+    match e { Ok(2) => {}, _ => return 107 }
+    let f: Result<u32, Status> = capture(b"/c/{id}", b"GET /c/no HTTP/1.1\r\n\r\n");
+    match f { Err(Status::BadRequest) => {}, _ => return 108 }
+    let g: Result<u32, Status> = capture(b"/d/{id}/{name}", b"GET /d/1/2 HTTP/1.1\r\n\r\n");
+    match g { Err(Status::Internal) => {}, _ => return 109 }
+    let h: Result<ravel::Text, Status> = capture(b"/e/{*name}", b"GET /e/a/b%2Fc HTTP/1.1\r\n\r\n");
+    match h { Ok(v) => if !text(&v, b"a/b/c") { return 110; }, _ => return 111 }
+    let i: Result<ravel::Text, Status> = capture(b"/e/{*name}", b"GET /e/%ZZ HTTP/1.1\r\n\r\n");
+    match i { Ok(v) => if !text(&v, b"%ZZ") { return 112; }, _ => return 113 }
+    let j: Result<bool, Status> = capture(b"/c/{id}", b"GET /c/on HTTP/1.1\r\n\r\n");
+    match j { Err(Status::BadRequest) => 0, _ => 114 }
 }

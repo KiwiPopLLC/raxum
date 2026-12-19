@@ -81,16 +81,24 @@ fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
         if let Err(e) = token(&mut doc, &src, value, i) { return Err(e); }
     }
     if let Err(e) = doc.end() { return Err(e); }
-    match doc.root() { Ok(root) => T::deserialize(&Field(root)), Err(e) => Err(e) }
+    match doc.root() { Ok(root) => T::deserialize(&Field(root, false)), Err(e) => Err(e) }
 }
 
 #[derive(Drop)]
-struct Field<'a>(ValueRef<'a, 66, 4096>);
+struct Field<'a>(ValueRef<'a, 66, 4096>, bool);
 
 impl<'a> Field<'a> {
+    fn scalar(&self) -> Result<ValueRef<'a, 66, 4096>, Error> {
+        if self.1 && self.0.is_object() {
+            if self.0.len() != 1 { return Err(Error::Index); }
+            return match self.0.get_entry(0) { Ok((_, v)) => Ok(v), Err(e) => Err(e) };
+        }
+        Ok(self.0)
+    }
+
     fn number(&self) -> Result<Decimal, Error> {
         let mut buf = [0u8; 128];
-        let n = match self.0.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
+        let n = match self.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
         if n == 0 { return Err(Error::Number); }
         let mut i = if buf[0] == b'+' || buf[0] == b'-' { 1usize } else { 0usize };
         if i == n || buf[i] < 48 || buf[i] > 57 { return Err(Error::Number); }
@@ -111,22 +119,33 @@ macro_rules! numeric {
 
 impl<'a> Deserializer for Field<'a> {
     fn kind(&self) -> Kind {
-        if self.0.is_string() && self.0.len() == 0 { return Kind::Null; }
+        if !self.1 && self.0.is_string() && self.0.len() == 0 { return Kind::Null; }
         self.0.kind()
     }
     fn len(&self) -> usize { self.0.len() }
     fn get<const N: usize>(&self, key: &[u8; N], len: usize) -> Result<Self, Error> {
-        match self.0.get(key, len) { Ok(v) => Ok(Field(v)), Err(e) => Err(e) }
+        match self.0.get(key, len) { Ok(v) => Ok(Field(v, self.1)), Err(e) => Err(e) }
     }
     fn get_entry(&self, i: usize) -> Result<(Self, Self), Error> {
-        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k),Field(v))), Err(e) => Err(e) }
+        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k, self.1),Field(v, self.1))), Err(e) => Err(e) }
     }
-    fn get_index(&self, _i: usize) -> Result<Self, Error> { Err(Error::TypeMismatch) }
-    fn copy_to<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<usize, Error> { self.0.copy_to(bytes) }
-    fn as_str(&self) -> Result<Text, Error> { self.0.as_str() }
+    fn tuple_len(&self) -> Result<usize, Error> {
+        if self.1 && self.0.is_object() { Ok(self.0.len()) } else { Err(Error::TypeMismatch) }
+    }
+    fn get_index(&self, i: usize) -> Result<Self, Error> {
+        if !self.1 { return Err(Error::TypeMismatch); }
+        match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, true)), Err(e) => Err(e) }
+    }
+    fn copy_to<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<usize, Error> {
+        match self.scalar() { Ok(v) => v.copy_to(bytes), Err(e) => Err(e) }
+    }
+    fn as_str(&self) -> Result<Text, Error> {
+        match self.scalar() { Ok(v) => v.as_str(), Err(e) => Err(e) }
+    }
     fn as_bool(&self) -> Result<bool, Error> {
-        if self.0.equals(b"true", 4) || self.0.equals(b"on", 2) { return Ok(true); }
-        if self.0.equals(b"false", 5) { return Ok(false); }
+        let v = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
+        if v.equals(b"true", 4) || (!self.1 && v.equals(b"on", 2)) { return Ok(true); }
+        if v.equals(b"false", 5) { return Ok(false); }
         Err(Error::TypeMismatch)
     }
     numeric!(as_u64, u64);
@@ -225,3 +244,32 @@ macro_rules! deref {
 }
 deref!(Query);
 deref!(Form);
+
+#[derive(Drop)]
+pub struct Path<T>(pub T);
+deref!(Path);
+
+impl<T: Deserialize> Path<T> {
+    pub fn from_matched(route: &raxum::routing::MatchedPath<'_>) -> Result<Self, Status> {
+        let mut captures = route.path_params();
+        let mut doc = Document::<66, 4096>::new();
+        if let Err(_) = doc.serialize_map() { return Err(Status::Internal); }
+        loop {
+            let (key, value) = match captures.next() {
+                Ok(core::Option::Some(pair)) => pair,
+                Ok(core::Option::None) => break,
+                Err(e) => return Err(e),
+            };
+            if ravel::utf8_error(&value.bytes, value.len) != value.len { return Err(Status::BadRequest); }
+            if let Err(_) = doc.serialize_str(&key.bytes, key.len) { return Err(Status::TooLarge); }
+            if let Err(_) = doc.serialize_str(&value.bytes, value.len) { return Err(Status::TooLarge); }
+        }
+        if let Err(_) = doc.end() { return Err(Status::Internal); }
+        let root = match doc.root() { Ok(v) => v, _ => return Err(Status::Internal) };
+        match T::deserialize(&Field(root, true)) {
+            Ok(v) => Ok(Path(v)),
+            Err(Error::Index) => Err(Status::Internal),
+            Err(_) => Err(Status::BadRequest),
+        }
+    }
+}

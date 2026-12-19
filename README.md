@@ -341,3 +341,26 @@ the struct inside `ravel::record!`. Unknown keys yield 400 for Query
 and 422 for JSON and POST Form. [Extractor tests](tests/json.rt) also
 show how a transparent ID wrapper accepts a scalar and how an alias
 is normalized to the canonical field name in a form response.
+
+### Typed path captures
+
+After `router.recognize(&request)`, use the optional adapter to
+deserialize named records, ordered tuples or one scalar.
+
+```rust
+let Path((page, name)) = match Path::<(u8, ravel::Text)>::from_matched(&matched) {
+    Ok(v) => v, Err(status) => return Response::error(status),
+};
+```
+
+Import `raxum_json::Path`. This accepts the matched route explicitly
+because the request does not store router state. The core iterator
+`matched.path_params().next()` returns decoded name/value pairs without
+Ravel. Captures are split before percent decoding. A literal plus stays
+a plus and invalid percent escapes stay literal. The older single-name
+`matched.path` helper retains its strict percent checks.
+
+Typed extraction rejects invalid UTF-8 and invalid values with 400.
+A scalar or tuple with the wrong capture count yields 500. The adapter
+uses up to 128 decoded bytes per capture and a 4096-byte document.
+See [path tests](tests/json.rt).
