@@ -1,7 +1,7 @@
 //! Static, named, and trailing wildcard routes. Handler IDs let an application
 //! dispatch heterogeneous async functions without boxing futures.
 use crate::http::{Method, Request, Status, token};
-use crate::extract::Param;
+use crate::extract::{Param, DefaultBodyLimit};
 
 #[derive(Copy, Drop)]
 pub struct MethodFilter(u16);
@@ -26,12 +26,27 @@ pub fn on(filter: MethodFilter, id: u16) -> MethodRouter { MethodRouter::new().o
 #[derive(Copy)]
 pub struct MethodRouter {
     handlers: [u16; 11],
+    // 0 inherits the next outer layer. Otherwise store limit + 1 so a
+    // zero-byte limit is distinct from inheritance and explicit disable.
+    limits: [u16; 11],
     mask: u16,
     conflict: bool,
 }
 
 impl MethodRouter {
-    pub fn new() -> MethodRouter { MethodRouter { handlers: [0u16; 11], mask: 0, conflict: false } }
+    pub fn new() -> MethodRouter { MethodRouter { handlers: [0u16; 11], limits: [0u16; 11], mask: 0, conflict: false } }
+
+    pub fn layer(mut self, limit: DefaultBodyLimit) -> Self {
+        let bounded = if limit.bytes > 4096 { 4096 } else { limit.bytes };
+        let mut i = 0usize;
+        while i < 11 {
+            if self.mask & (1u16 << i) != 0 && self.limits[i] == 0 {
+                self.limits[i] = bounded as u16 + 1;
+            }
+            i += 1;
+        }
+        self
+    }
 
     fn add(mut self, index: usize, id: u16) -> MethodRouter {
         let bit = 1u16 << index;
@@ -45,17 +60,29 @@ impl MethodRouter {
         if right.conflict { self.conflict = true; }
         let mut i = 0usize;
         while i < 11 {
-            if right.mask & (1u16 << i) != 0 { self = self.add(i, right.handlers[i]); }
+            if right.mask & (1u16 << i) != 0 {
+                self = self.add(i, right.handlers[i]);
+                self.limits[i] = right.limits[i];
+            }
             i += 1;
         }
         self
     }
 
-    fn select(&self, method: u8) -> Result<u16, Status> {
+    fn limited(&self) -> bool {
+        let mut i = 0usize;
+        while i < 11 {
+            if self.limits[i] != 0 { return true; }
+            i += 1;
+        }
+        false
+    }
+
+    fn select(&self, method: u8) -> Result<usize, Status> {
         let i = method as usize;
-        if self.mask & (1u16 << i) != 0 { return Ok(self.handlers[i]); }
-        if method == Method::HEAD && self.mask & 1 != 0 { return Ok(self.handlers[0]); }
-        if self.mask & 256 != 0 { return Ok(self.handlers[8]); }
+        if self.mask & (1u16 << i) != 0 { return Ok(i); }
+        if method == Method::HEAD && self.mask & 1 != 0 { return Ok(0); }
+        if self.mask & 256 != 0 { return Ok(8); }
         let allowed = if self.mask & 1 != 0 { self.mask | 2 } else { self.mask };
         Err(Status::Allow(allowed))
     }
@@ -351,7 +378,7 @@ pub enum RouteError { InvalidPattern, Conflict, Capacity }
 #[derive(Copy, Drop)]
 pub struct Router {
     routes: [Route; 16],
-    direct: bool,
+    dispatch: bool,
     len: usize,
     fallback: Route,
     keep_root: bool,
@@ -363,18 +390,37 @@ pub struct Router {
 
 impl Router {
     pub fn new() -> Router {
-        Router { routes: [empty(); 16], direct: false, len: 0, fallback: empty(),
+        Router { routes: [empty(); 16], dispatch: false, len: 0, fallback: empty(),
                  keep_root: true, keep_slash: false, root: MethodRouter::new(),
                  failed: false, error: RouteError::InvalidPattern }
     }
 
+    /// Apply to existing endpoints only. The layer closest to the
+    /// handler wins, including an explicit disable on a nested route.
+    pub fn layer(mut self, limit: DefaultBodyLimit) -> Self {
+        self.fallback.methods = self.fallback.methods.layer(limit);
+        self.route_layer(limit)
+    }
+
+    pub fn route_layer(mut self, limit: DefaultBodyLimit) -> Self {
+        let mut i = 0usize;
+        while i < self.len {
+            self.routes[i].methods = self.routes[i].methods.layer(limit);
+            i += 1;
+        }
+        self.root = self.root.layer(limit);
+        self.dispatch = true;
+        self
+    }
+
     pub fn has_routes(&self) -> bool { self.len != 0 }
 
-    pub(crate) fn direct_response(&self, req: &Request) -> core::Option<crate::Response> {
-        if !self.direct {
+    pub(crate) fn direct_response(&self, req: &mut Request) -> core::Option<crate::Response> {
+        // A plain table of handler IDs lets the handler do the only lookup.
+        if !self.dispatch && !self.fallback.methods.limited() {
             if let Endpoint::Handler = self.fallback.endpoint { return core::Option::None; }
         }
-        match self.recognize(req) {
+        match self.recognize_mut(req) {
             Ok(route) => route.call_service(),
             Err(_) => core::Option::None,
         }
@@ -407,6 +453,7 @@ impl Router {
 
     fn insert(&mut self, mut route: Route) {
         if self.failed { return; }
+        if route.methods.limited() { self.dispatch = true; }
         if !route.compile() { self.fail(RouteError::InvalidPattern); return; }
         let mut i = 0usize;
         while i < self.len {
@@ -426,7 +473,7 @@ impl Router {
             i += 1;
         }
         if self.len == 16 { self.fail(RouteError::Capacity); return; }
-        if let Endpoint::Service(_) = route.endpoint { self.direct = true; }
+        if let Endpoint::Service(_) = route.endpoint { self.dispatch = true; }
         self.routes[self.len] = route;
         self.len += 1;
     }
@@ -603,7 +650,23 @@ impl Router {
         self
     }
 
+    // Read-only inspection does not install layers on the request.
     pub fn recognize<'a>(&'a self, req: &'a Request) -> Result<MatchedPath<'a>, Status> {
+        match self.resolve(req) {
+            Ok((route, index)) => Ok(MatchedPath { handler: route.methods.handlers[index], route, request: req }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn recognize_mut<'a>(&'a self, req: &'a mut Request) -> Result<MatchedPath<'a>, Status> {
+        req.body_limit = 4096;
+        let (route, index) = match self.resolve(req) { Ok(v) => v, Err(e) => return Err(e) };
+        let limit = route.methods.limits[index];
+        if limit != 0 { req.body_limit = limit as usize - 1; }
+        Ok(MatchedPath { handler: route.methods.handlers[index], route, request: req })
+    }
+
+    fn resolve<'a>(&'a self, req: &Request) -> Result<(&'a Route, usize), Status> {
         if self.failed { return Err(Status::Internal); }
         if !req.complete { return Err(Status::BadRequest); }
         let mut idx = self.len;
@@ -616,15 +679,13 @@ impl Router {
         }
         if idx == self.len {
             if self.fallback.methods.mask == 0 { return Err(Status::NotFound); }
-            return Ok(MatchedPath { handler: self.fallback.methods.handlers[8],
-                                    route: &self.fallback, request: req });
+            return Ok((&self.fallback, 8));
         }
         let route = &self.routes[idx];
-        let handler = match route.methods.select(req.method()) {
-            Ok(id) => id,
-            Err(e) => return Err(e),
-        };
-        Ok(MatchedPath { handler, route, request: req })
+        match route.methods.select(req.method()) {
+            Ok(index) => Ok((route, index)),
+            Err(e) => Err(e),
+        }
     }
 }
 

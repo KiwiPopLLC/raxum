@@ -82,7 +82,7 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
     }
 
     // Last added is outermost. Synchronous chains need no allocations.
-    pub async fn call(&self, request: Request) -> Response where S: Any, F: 'static {
+    pub async fn call(&self, mut request: Request) -> Response where S: Any, F: 'static {
         if let Err(_) = self.validate() { return Response::error(Status::Internal); }
         let method = request.method();
         let mut i = self.len;
@@ -108,7 +108,7 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
                 return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
             }
         }
-        let response = match self.router.direct_response(&request) {
+        let response = match self.router.direct_response(&mut request) {
             core::Option::Some(response) => response,
             _ => (self.call)(self.router, request, self.state).await,
         };
@@ -187,10 +187,10 @@ impl Router {
         self.with_state(()).handler(unhandled)
     }
 
-    pub async fn oneshot(self, request: Request) -> Response {
+    pub async fn oneshot(self, mut request: Request) -> Response {
         // Tower oneshot returns the service response before wire-level
         // HEAD suppression. The transport-facing Service handles framing.
-        match self.recognize(&request) {
+        match self.recognize_mut(&mut request) {
             Ok(route) => match route.call_service() {
                 core::Option::Some(response) => response,
                 core::Option::None => Response::error(Status::Internal),

@@ -47,6 +47,7 @@ pub struct Request {
     pub(crate) headers: usize,
     pub(crate) head: usize,
     pub(crate) body_len: usize,
+    pub(crate) body_limit: usize,
     method: u8,
     pub(crate) complete: bool,
     failed: bool,
@@ -84,7 +85,7 @@ impl Request {
             values: Extensions::new(),
             persistent: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
-            body_len: 0, method: Method::OTHER, complete: false, failed: false,
+            body_len: 0, body_limit: 4096, method: Method::OTHER, complete: false, failed: false,
         }
     }
 
@@ -290,8 +291,14 @@ impl Request {
         Err(Status::BadRequest)
     }
 
-    pub fn body<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+    pub(crate) fn check_body_limit(&self) -> Result<(), Status> {
         if !self.complete { return Err(Status::BadRequest); }
+        if self.body_len > self.body_limit { return Err(Status::PayloadTooLarge); }
+        Ok(())
+    }
+
+    pub fn body<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, Status> {
+        if let Err(e) = self.check_body_limit() { return Err(e); }
         if self.body_len > N { return Err(Status::PayloadTooLarge); }
         let mut i = 0usize;
         while i < self.body_len { out[i] = self.bytes[self.head + i]; i += 1; }

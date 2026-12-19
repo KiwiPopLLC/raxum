@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let rc = limits(); if rc != 0 { return rc; }
     let n = characters(); if n != 0 { return n; }
     let rc = json_event(); if rc != 0 { return rc; }
     let code = paging(); if code != 0 { return code; }
@@ -414,4 +415,24 @@ fn characters() -> u8 {
     match v { Ok('\u{20ac}') => {}, _ => return 5 }
     let v: Result<char, Status> = capture(b"/{c}", b"GET /e%CC%81 HTTP/1.1\r\n\r\n");
     match v { Err(Status::BadRequest) => 0, _ => 6 }
+}
+
+fn limits() -> u8 {
+    let app = raxum::Router::new().route(b"/", raxum::routing::any(1))
+        .layer(raxum::extract::DefaultBodyLimit::max(2));
+    let mut req = Request::new();
+    let wire = b"POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":7}";
+    req.push(wire, 78);
+    let m = match app.recognize_mut(&mut req) { Ok(m) => m, _ => return 177 };
+    match Json::<Input>::from_request(m.request()) {
+        Err(JsonRejection::BytesRejection(Status::PayloadTooLarge)) => {}, _ => return 178,
+    }
+    let mut bad = Request::new();
+    let wire = b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nxxx";
+    bad.push(wire, 41);
+    let m = match app.recognize_mut(&mut bad) { Ok(m) => m, _ => return 179 };
+    match Json::<Input>::from_request(m.request()) {
+        Err(JsonRejection::MissingJsonContentType) => {}, _ => return 180,
+    }
+    0
 }

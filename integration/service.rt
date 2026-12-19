@@ -1,3 +1,4 @@
+mod limits;
 mod around;
 mod extensions;
 //! State, layer order, multiple slow clients and draining on shutdown.
@@ -130,6 +131,7 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let n = limits::run().await; if n != 0 { return n; }
     let n = around::run().await; if n != 0 { return n; }
     let n = extensions::run(); if n != 0 { return n; }
     let n = services::run().await; if n != 0 { return n; }

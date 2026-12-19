@@ -4,6 +4,25 @@ pub mod connect_info { pub use crate::extensions::{Connected, ConnectInfo, MockC
 pub use crate::http::Request;
 use crate::http::{Method, Status, same, token};
 
+/// Limit decoded bytes consumed by buffered extractors. Disabling this
+/// policy leaves the independent HTTP framing and storage bounds in place.
+#[derive(Copy, Drop)]
+pub struct DefaultBodyLimit { pub(crate) bytes: usize }
+impl DefaultBodyLimit {
+    pub fn max(bytes: usize) -> Self { DefaultBodyLimit { bytes } }
+    pub fn disable() -> Self { Self::max(4096) }
+}
+
+// A borrowed view of the decoded bytes without an additional copy.
+pub type Bytes<'a> = Raw<'a>;
+impl<'a> FromRequest<'a> for Raw<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        if let Err(e) = req.check_body_limit() { return Err(e); }
+        Ok(Raw { slash: false, req, start: req.head, end: req.head + req.body_len })
+    }
+}
+
 #[derive(Drop)]
 pub struct Param {
     pub bytes: [u8; 128],
@@ -213,6 +232,7 @@ impl Request {
         if !media.is_media_type(b"application", b"x-www-form-urlencoded", false) {
             return Err(Status::UnsupportedMediaType);
         }
+        if let Err(e) = self.check_body_limit() { return Err(e); }
         Ok(Raw { slash: false, req: self, start: self.head, end: self.head + self.body_len })
     }
 }

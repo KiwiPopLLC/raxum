@@ -649,3 +649,41 @@ completion or cancellation. Allocation failure yields a 500 response.
 `Next::run` returns a small owning future. The eight-layer limit includes
 synchronous guards and response maps. This API operates on buffered
 requests and responses. Streaming connections use the transport API.
+
+### Per-route limits for buffered extractors
+
+Set a limit on the method, on existing routes with `Router::route_layer`,
+or on existing routes and the custom fallback with `Router::layer`.
+
+```rust
+use raxum::{Router, extract::DefaultBodyLimit, routing::{post, put}};
+
+fn routes() -> Router {
+    Router::new()
+        .route(b"/item", post(1).layer(DefaultBodyLimit::max(128)))
+        .route(b"/item", put(2))
+        .route(b"/bulk", post(3).layer(DefaultBodyLimit::disable()))
+        .layer(DefaultBodyLimit::max(512))
+}
+```
+
+POST to `/item` permits 128 decoded bytes, PUT permits 512 and
+`/bulk` retains the 4096-byte framing cap. The innermost limit wins.
+Methods and routes added after the layer are unaffected. A zero limit
+allows an empty body. A larger limit or `disable()` cannot grow the
+buffer. Axum's default buffered extractor limit is 2 MiB.
+
+`Service::call` and `Router::oneshot` install the policy before calling
+the selected handler or direct service. For manual dispatch, call
+`router.recognize_mut(&mut request)` and extract from the returned
+`MatchedPath::request()`. Read-only `recognize(&request)` only looks up
+the route and does not install layers.
+
+`request.extract::<raxum::extract::Bytes<'_>>()` borrows the decoded
+body. This extractor, `Request::body`, JSON and body-based forms return
+HTTP 413 on excess input. Multipart checks on the first `next_field()`.
+JSON and form media-type checks run before body extraction. GET and
+HEAD form queries and handlers that ignore the body do not consume
+this limit. The separate streaming API still takes its own limit in
+`Connection::receive(limit)`. See the [service tests](integration/limits.rt)
+and [extractor tests](tests/multipart.rt).

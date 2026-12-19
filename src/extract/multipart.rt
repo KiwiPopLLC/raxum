@@ -140,6 +140,7 @@ impl<'a> Multipart<'a> {
     pub fn next_field(&mut self) -> Result<Option<Field<'a>>, Status> {
         if self.done { return Ok(None); }
         let req = self.boundary.req;
+        if let Err(e) = req.check_body_limit() { self.done = true; return Err(e); }
         let end = req.head + req.body_len;
         let mut i = self.pos;
         if self.first {

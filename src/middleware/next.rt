@@ -83,12 +83,12 @@ struct Target<S, F> { state: S, router: Router, handler: fn(Router, Request, S) 
 impl<S: Drop, F> Drop for Target<S, F> { fn drop(&mut self) {} }
 
 fn call<S: Copy, F: Future<Output = Response> + Drop + 'static>(
-    ptr: *mut u8, request: Request,
+    ptr: *mut u8, mut request: Request,
 ) -> ResponseFuture {
     // The callback and Target<S, F> are installed together. Pass only
     // owned copies into the future, never a borrow of the target.
     let target = unsafe { &*(ptr as *const Target<S, F>) };
-    if let core::Option::Some(response) = target.router.direct_response(&request) {
+    if let core::Option::Some(response) = target.router.direct_response(&mut request) {
         return ResponseFuture::new(ready(response));
     }
     ResponseFuture::new((target.handler)(target.router, request, target.state))

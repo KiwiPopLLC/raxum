@@ -51,16 +51,17 @@ impl<T: Deserialize> Json<T> {
 
     /// Require application/json or an application subtype with a +json suffix.
     pub fn from_request(req: &Request) -> Result<Json<T>, JsonRejection> {
-        let mut body = [0u8; 4096];
-        let n = match req.body(&mut body) {
-            Ok(n) => n,
-            Err(s) => return Err(JsonRejection::BytesRejection(s)),
-        };
+        if !req.is_complete() { return Err(JsonRejection::BytesRejection(Status::BadRequest)); }
         match req.header(b"content-type") {
             Ok(v) => if !v.is_media_type(b"application", b"json", true) { return Err(JsonRejection::MissingJsonContentType); },
             Err(Status::TooLarge) => return Err(JsonRejection::BytesRejection(Status::TooLarge)),
             Err(_) => return Err(JsonRejection::MissingJsonContentType),
         }
+        let mut body = [0u8; 4096];
+        let n = match req.body(&mut body) {
+            Ok(n) => n,
+            Err(s) => return Err(JsonRejection::BytesRejection(s)),
+        };
         let mut doc = Document::<256, 4096>::new();
         Json::<T>::from_bytes(&body, n, &mut doc)
     }
