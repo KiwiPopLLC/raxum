@@ -12,6 +12,7 @@ pub struct WebSocketUpgrade {
     unmasked: bool,
     key: [u8; 24],
     offered: Param,
+    has_offers: bool,
     selected: Param,
 }
 
@@ -36,6 +37,7 @@ impl<'a> FromRequestParts<'a> for WebSocketUpgrade {
         let mut version = false;
         let mut nonce = false;
         let mut key = [0u8; 24];
+        let mut has_offers = false;
         let mut offered = Param { bytes: [0u8; 128], len: 0 };
         let mut i = req.headers;
         let bytes = &req.bytes;
@@ -63,11 +65,12 @@ impl<'a> FromRequestParts<'a> for WebSocketUpgrade {
                 while j < 24 { key[j] = bytes[h.start + j]; j += 1; }
                 nonce = true;
             } else if same(bytes, i, h.colon, b"Sec-WebSocket-Protocol") {
-                if offered.len > 0 {
+                if has_offers {
                     if offered.len == 128 { return Err(Status::TooLarge); }
                     offered.bytes[offered.len] = 44;
                     offered.len += 1;
                 }
+                has_offers = true;
                 let mut j = h.start;
                 while j < h.end {
                     if offered.len == 128 { return Err(Status::TooLarge); }
@@ -79,8 +82,54 @@ impl<'a> FromRequestParts<'a> for WebSocketUpgrade {
             i = h.next;
         }
         if !connection || !upgrade || !version || !nonce || !valid_key(&key) { return Err(Status::BadRequest); }
-        Ok(WebSocketUpgrade { key, offered, frame_limit: 4096, message_limit: 4096,
+        Ok(WebSocketUpgrade { key, offered, has_offers, frame_limit: 4096, message_limit: 4096,
             unmasked: false, selected: Param { bytes: [0u8; 128], len: 0 } })
+    }
+}
+
+/// Axum iterates a sorted set. Rescan the bounded header to find
+/// the next distinct value without allocating a separate token table.
+#[derive(Drop)]
+pub struct RequestedProtocols<'a> {
+    header: &'a Param,
+    previous: usize,
+    end: usize,
+    done: bool,
+}
+
+fn less(bytes: &[u8; 128], mut a: usize, end_a: usize, mut b: usize, end_b: usize) -> bool {
+    while a < end_a && b < end_b {
+        if bytes[a] != bytes[b] { return bytes[a] < bytes[b]; }
+        a += 1;
+        b += 1;
+    }
+    b < end_b
+}
+
+impl<'a> RequestedProtocols<'a> {
+    pub fn next(&mut self) -> core::Option<Param> {
+        if self.done { return None; }
+        let bytes = &self.header.bytes;
+        let mut best = 129usize;
+        let mut end = 0usize;
+        let mut i = 0usize;
+        while i <= self.header.len {
+            let mut left = i;
+            while i < self.header.len && bytes[i] != 44 { i += 1; }
+            let mut right = i;
+            while left < right && (bytes[left] == 32 || bytes[left] == 9) { left += 1; }
+            while left < right && (bytes[right - 1] == 32 || bytes[right - 1] == 9) { right -= 1; }
+            if (self.previous == 129 || less(bytes, self.previous, self.end, left, right))
+                && (best == 129 || less(bytes, left, right, best, end)) {
+                best = left;
+                end = right;
+            }
+            i += 1;
+        }
+        if best == 129 { self.done = true; return None; }
+        self.previous = best;
+        self.end = end;
+        match Param::raw(bytes, best, end) { Ok(p) => Some(p), Err(_) => None }
     }
 }
 
@@ -100,7 +149,24 @@ impl WebSocketUpgrade {
     pub fn decoder(&self) -> Decoder {
         Decoder::configured(self.frame_limit, self.message_limit, self.unmasked)
     }
+    pub fn requested_protocols(&self) -> RequestedProtocols<'_> {
+        RequestedProtocols { header: &self.offered, previous: 129, end: 0, done: !self.has_offers }
+    }
+
+    /// Manual selection accepts unoffered names but only a single HTTP token.
+    pub fn set_selected_protocol(&mut self, protocol: Param) -> Result<(), Status> {
+        if protocol.len > 128 { return Err(Status::TooLarge); }
+        if protocol.len == 0 { return Err(Status::BadRequest); }
+        let mut i = 0usize;
+        while i < protocol.len {
+            if !token(protocol.bytes[i]) { return Err(Status::BadRequest); }
+            i += 1;
+        }
+        self.selected = protocol;
+        Ok(())
+    }
     pub fn protocols<const N: usize, const M: usize>(mut self, names: &[[u8; N]; M]) -> Self {
+        self.selected.len = 0;
         let mut i = 0usize;
         while i < M {
             self = self.protocol(&names[i]);

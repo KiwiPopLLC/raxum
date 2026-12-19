@@ -676,8 +676,17 @@ It accepts one connection at a time with a ten-second session timeout.
   the correct path, origin and application credentials before upgrading.
   Use `reject(&response).await` to refuse a session.
 * Call `protocol(b"chat").protocol(b"other")` in server preference order
-  or use `protocols` for an array of equal-length names. Inspect
-  `selected_protocol()` before calling `on_upgrade().await` for the socket.
+  or use `protocols` for an array of equal-length names. Each call to
+  `protocols` replaces the previous selection and clears it on a miss.
+  The singular `protocol` helper keeps the first match.
+* For custom negotiation, iterate `requested_protocols().next()` using
+  one saved iterator. It yields owned `Param` values in byte order with
+  duplicates removed. It borrows the upgrade while scanning the bounded
+  header. Finish iterating before calling `set_selected_protocol(param)`.
+  Choose a name offered by the client. The setter checks for a single
+  nonempty HTTP token and preserves the previous choice on error.
+  Inspect `selected_protocol()` before calling `on_upgrade().await`.
+  See the [negotiation tests](tests/ws.rt).
 * `recv().await` yields optional results. It joins fragments, validates text,
   replies to ping and echoes a peer close before yielding those messages.
   Close payloads include the two-byte network-order status if present.

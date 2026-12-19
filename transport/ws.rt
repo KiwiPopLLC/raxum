@@ -69,6 +69,12 @@ impl<I: AsyncRead + AsyncWrite + Drop> Upgrade<I> {
         self.upgrade = self.upgrade.protocol(name);
         self
     }
+    pub fn requested_protocols(&self) -> raxum::extract::ws::RequestedProtocols<'_> {
+        self.upgrade.requested_protocols()
+    }
+    pub fn set_selected_protocol(&mut self, protocol: Param) -> Result<(), Status> {
+        self.upgrade.set_selected_protocol(protocol)
+    }
     pub fn selected_protocol(&self) -> core::Option<&Param> { self.upgrade.selected_protocol() }
     pub async fn reject(mut self, response: &Response) -> Result<(), isize> {
         respond(&mut self.io, response).await

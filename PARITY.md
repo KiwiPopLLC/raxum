@@ -87,6 +87,13 @@ The [extractor tests](tests/json.rt) also check decoded pair values,
 error metadata and the underlying UTF-8 offset. The [handler tests](integration/handlers.rt)
 include optional capture extraction and custom rejection handling.
 
+[Subprotocol negotiation](tests/ws.rt) follows
+[Axum's upgrade API](https://github.com/tokio-rs/axum/blob/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/extract/ws.rs#L290).
+Compared 514 live HTTP/1.1 upgrades. Both servers reported identical
+sorted offers and response protocol headers, including repeated headers,
+empty list elements, shared prefixes, a 128-byte name and replacement
+of a manual selection by a server preference list.
+
 ## Remaining differences
 
 * Path capture names and decoded values fit 128 bytes each. The path
@@ -105,7 +112,9 @@ include optional capture extraction and custom rejection handling.
   streaming API for larger transfers.
 * HTTP/1.1 WebSocket callbacks take a function and optional owned context.
   There is no failure callback, compression, split sink or write buffer
-  tuning. Pending callbacks consume one of eight response extension slots. Protocol offers fit 128 bytes. Frames
+  tuning. Pending callbacks consume one of eight response extension slots. Protocol offers fit 128 bytes.
+  Manual selections must be nonempty HTTP tokens. Axum accepts general
+  header values. Frames
   and messages fit 4096 bytes. Close uses a raw validated payload.
   The handshake requires a canonical 16-byte nonce in base64 and rejects
   duplicate keys, versions and upgrade headers. Axum accepts arbitrary

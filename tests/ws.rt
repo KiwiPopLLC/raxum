@@ -12,6 +12,7 @@ fn exact<const N: usize>(res: &Response, expected: &[u8; N]) -> bool {
 }
 
 pub fn run() -> u8 {
+    let rc = negotiation(); if rc != 0 { return rc; }
     let req = super::request(b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: other, chat\r\nSec-WebSocket-Version: 13\r\n\r\n");
     if !req.requests_websocket() || !req.keep_alive() { return 122; }
     let closing = super::request(b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n");
@@ -99,5 +100,28 @@ fn headers(upgrade: &WebSocketUpgrade) -> u8 {
     match ordinary.extensions().get::<u16>() { Some(v) => if *v != 3 { return 131; }, _ => return 132 }
     let oversized = Extension([0u8; 4097]).into_response();
     if oversized.bytes[9] != b'5' || !oversized.extensions().is_empty() { return 133; }
+    0
+}
+
+fn negotiation() -> u8 {
+    use core::Option::Some;
+    let req = super::request(b"GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: zed, chat, Chat\r\nSec-WebSocket-Protocol: chat, \tcha\r\n\r\n");
+    let mut ws = match WebSocketUpgrade::from_request_parts(&req) { Ok(u) => u, _ => return 1 };
+    let mut offers = ws.requested_protocols();
+    match offers.next() { Some(p) => if !p.is(b"Chat") { return 2; }, _ => return 3 }
+    match offers.next() { Some(p) => if !p.is(b"cha") { return 4; }, _ => return 5 }
+    match offers.next() { Some(p) => if !p.is(b"chat") { return 6; }, _ => return 7 }
+    let last = match offers.next() { Some(p) => p, _ => return 8 };
+    if !last.is(b"zed") { return 9; }
+    if let Some(_) = offers.next() { return 10; }
+    if let Err(_) = ws.set_selected_protocol(last) { return 11; }
+    let mut bad = raxum::Param { bytes: [0u8; 128], len: 1 };
+    bad.bytes[0] = 13;
+    if let Ok(_) = ws.set_selected_protocol(bad) { return 12; }
+    match ws.selected_protocol() { Some(p) => if !p.is(b"zed") { return 13; }, _ => return 14 }
+    let ws = ws.protocols(&[*b"chat", *b"Chat"]);
+    match ws.selected_protocol() { Some(p) => if !p.is(b"chat") { return 15; }, _ => return 16 }
+    let ws = ws.protocols(&[*b"unmatched"]);
+    if let Some(_) = ws.selected_protocol() { return 17; }
     0
 }
