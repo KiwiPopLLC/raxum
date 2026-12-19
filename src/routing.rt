@@ -95,9 +95,9 @@ pub fn trace(id: u16) -> MethodRouter { MethodRouter::new().trace(id) }
 pub fn any(id: u16) -> MethodRouter { MethodRouter::new().any(id) }
 
 #[derive(Copy)]
-struct Route { pattern: [u8; 128], len: usize, methods: MethodRouter }
+struct Route { scoped: bool, descendants_only: bool, match_slash: bool, pattern: [u8; 128], len: usize, methods: MethodRouter }
 
-fn empty() -> Route { Route { pattern: [0u8; 128], len: 0, methods: MethodRouter::new() } }
+fn empty() -> Route { Route { scoped: false, descendants_only: false, match_slash: false, pattern: [0u8; 128], len: 0, methods: MethodRouter::new() } }
 
 fn segment<const N: usize>(data: &[u8; N], start: usize, end: usize) -> usize {
     let mut i = start;
@@ -130,7 +130,7 @@ impl Route {
             if pos < end && self.pattern[pos] == 123 {
                 if end - pos < 3 || self.pattern[end-1] != 125 { return false; }
                 let tail = self.pattern[pos+1] == 42;
-                if tail && (end != self.len || end - pos < 4) { return false; }
+                if tail && (self.scoped || end != self.len || end - pos < 4) { return false; }
                 let name = if tail { pos+2 } else { pos+1 };
                 let mut i = name;
                 while i < end-1 {
@@ -193,7 +193,11 @@ impl Route {
                 if !equal(&self.pattern, i, a, &req.bytes, j, b) { return 0; }
                 rank += 3 * weight;
             }
-            if a == self.len && b == req.end { return rank; }
+            if a == self.len && b == req.end {
+                return if self.descendants_only { 0 } else { rank };
+            }
+            // A nested fallback also matches a nonempty remainder.
+            if self.scoped && a == self.len && (self.match_slash || b + 1 < req.end) { return rank; }
             if a == self.len || b == req.end { return 0; }
             weight /= 4;
             i = a + 1;
@@ -208,7 +212,7 @@ pub struct MatchedPath<'a> { pub handler: u16, route: &'a Route, request: &'a Re
 impl<'a> MatchedPath<'a> {
     /// Return the route template before substituting captured values.
     pub fn as_str(&self) -> Result<Param, Status> {
-        if self.route.len == 0 { return Err(Status::NotFound); }
+        if self.route.scoped || self.route.len == 0 { return Err(Status::NotFound); }
         Param::raw(&self.route.pattern, 0, self.route.len)
     }
 
@@ -242,14 +246,17 @@ pub struct Router {
     routes: [Route; 16],
     len: usize,
     fallback: Route,
-    no_method: Route,
+    keep_root: bool,
+    keep_slash: bool,
+    root: MethodRouter,
     failed: bool,
     error: RouteError,
 }
 
 impl Router {
     pub fn new() -> Router {
-        Router { routes: [empty(); 16], len: 0, fallback: empty(), no_method: empty(),
+        Router { routes: [empty(); 16], len: 0, fallback: empty(),
+                 keep_root: true, keep_slash: false, root: MethodRouter::new(),
                  failed: false, error: RouteError::InvalidPattern }
     }
 
@@ -268,7 +275,7 @@ impl Router {
         if !route.valid() { self.fail(RouteError::InvalidPattern); return; }
         let mut i = 0usize;
         while i < self.len {
-            if self.routes[i].same_shape(&route) {
+            if self.routes[i].scoped == route.scoped && self.routes[i].same_shape(&route) {
                 if !equal(&self.routes[i].pattern, 0, self.routes[i].len, &route.pattern, 0, route.len) {
                     self.fail(RouteError::Conflict);
                     return;
@@ -304,7 +311,12 @@ impl Router {
     pub fn reset_fallback(mut self) -> Router { self.fallback = empty(); self }
 
     pub fn method_not_allowed_fallback(mut self, id: u16) -> Router {
-        self.no_method.methods = any(id);
+        let mut i = 0usize;
+        while i < self.len {
+            let methods = self.routes[i].methods;
+            if methods.mask & 256 == 0 { self.routes[i].methods = methods.fallback(id); }
+            i += 1;
+        }
         self
     }
 
@@ -314,32 +326,90 @@ impl Router {
             if self.fallback.methods.mask != 0 { self.fail(RouteError::Conflict); }
             self.fallback = other.fallback;
         }
-        if other.no_method.methods.mask != 0 {
-            if self.no_method.methods.mask != 0 { self.fail(RouteError::Conflict); }
-            self.no_method = other.no_method;
-        }
         let mut i = 0usize;
         while i < other.len { self.insert(other.routes[i]); i += 1; }
         self
     }
 
+    /// Configure how a subsequent nest maps the child's slash handler.
+    pub fn without_slash_route(mut self) -> Router {
+        self.keep_root = true;
+        self.keep_slash = false;
+        self.root = MethodRouter::new();
+        self
+    }
+
+    pub fn without_root_route(mut self) -> Router {
+        self.keep_root = false;
+        self.keep_slash = true;
+        self.root = MethodRouter::new();
+        self
+    }
+
+    pub fn add_slash_handler_to_root_route(mut self) -> Router {
+        self.keep_root = true;
+        self.keep_slash = true;
+        self.root = MethodRouter::new();
+        self
+    }
+
+    pub fn route_root(self, methods: MethodRouter) -> Router {
+        let mut nested = self.without_root_route();
+        if methods.mask == 0 || methods.conflict { nested.fail(RouteError::InvalidPattern); }
+        nested.root = methods;
+        nested
+    }
+
+    fn insert_slash(&mut self, mut route: Route) {
+        if route.len >= 128 { self.fail(RouteError::Capacity); return; }
+        route.pattern[route.len] = 47;
+        route.len += 1;
+        route.scoped = false;
+        self.insert(route);
+    }
+
     pub fn nest<const N: usize>(mut self, prefix: &[u8; N], other: Router) -> Router {
         if other.failed { self.fail(other.error); return self; }
-        if N < 2 || prefix[0] != 47 || prefix[N-1] == 47 || other.fallback.methods.mask != 0
-            || other.no_method.methods.mask != 0 { self.fail(RouteError::InvalidPattern); return self; }
+        if N > 128 { self.fail(RouteError::Capacity); return self; }
+        if N < 2 || prefix[0] != 47 || prefix[N-1] == 47 {
+            self.fail(RouteError::InvalidPattern);
+            return self;
+        }
+        let mut base = empty();
+        base.scoped = true;
+        base.methods = any(0);
+        base.len = N;
+        let mut k = 0usize;
+        while k < N { base.pattern[k] = prefix[k]; k += 1; }
+        if !base.valid() { self.fail(RouteError::InvalidPattern); return self; }
+        if other.root.mask != 0 {
+            let mut explicit = base;
+            explicit.scoped = false;
+            explicit.methods = other.root;
+            self.insert(explicit);
+        }
         let mut i = 0usize;
         while i < other.len {
             let child = &other.routes[i];
             let tail = if child.len == 1 { 0usize } else { child.len };
             if N > 128 - tail { self.fail(RouteError::Capacity); return self; }
-            let mut route = empty();
-            let mut j = 0usize;
-            while j < N { route.pattern[j] = prefix[j]; j += 1; }
+            let mut route = base;
+            route.scoped = child.scoped;
+            let mut j = N;
             while j < N + tail { route.pattern[j] = child.pattern[j - N]; j += 1; }
             route.len = j;
             route.methods = child.methods;
-            self.insert(route);
+            route.descendants_only = child.descendants_only;
+            route.match_slash = child.match_slash;
+            if child.len == 1 && other.keep_slash { self.insert_slash(route); }
+            if child.len != 1 || other.keep_root { self.insert(route); }
             i += 1;
+        }
+        if other.fallback.methods.mask != 0 {
+            base.methods = other.fallback.methods;
+            base.match_slash = other.keep_slash;
+            base.descendants_only = !other.keep_root;
+            self.insert(base);
         }
         self
     }
@@ -352,7 +422,7 @@ impl Router {
         let mut i = 0usize;
         while i < self.len {
             let score = self.routes[i].score(req);
-            if score > best { idx = i; best = score; }
+            if score > best || (score == best && self.routes[idx].scoped && !self.routes[i].scoped) { idx = i; best = score; }
             i += 1;
         }
         if best == 0 {
@@ -363,10 +433,7 @@ impl Router {
         let route = &self.routes[idx];
         let handler = match route.methods.select(req.method()) {
             Ok(id) => id,
-            Err(e) => {
-                if self.no_method.methods.mask == 0 { return Err(e); }
-                self.no_method.methods.handlers[8]
-            }
+            Err(e) => return Err(e),
         };
         Ok(MatchedPath { handler, route, request: req })
     }

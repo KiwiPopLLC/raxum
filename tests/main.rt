@@ -9,6 +9,10 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
 }
 
 fn main() -> u8 {
+    let root_rc = roots();
+    if root_rc != 0 { return root_rc; }
+    let nested = nesting();
+    if nested != 0 { return nested; }
     let rc = chunks();
     if rc != 0 { return rc; }
     let ok: Result<Html<'_, 2>, Status> = Ok(Html { body: b"hi" });
@@ -134,6 +138,10 @@ fn chunks() -> u8 {
     let mut out = [0u8; 3];
     match req.body(&mut out) { Ok(3) => {}, _ => return 183 }
     if out[0] != 120 || out[1] != 121 || out[2] != 122 { return 184; }
+    let scoped = Router::new().nest(b"/a", Router::new().fallback(12).without_root_route());
+    if dispatch(&scoped, b"GET /a HTTP/1.1\r\n\r\n") != 0 { return 185; }
+    if dispatch(&scoped, b"GET /a/ HTTP/1.1\r\n\r\n") != 12 { return 186; }
+    if dispatch(&scoped, b"GET /a/x HTTP/1.1\r\n\r\n") != 12 { return 187; }
     if !invalid(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") { return 185; }
     if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") { return 186; }
     if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n") { return 187; }
@@ -142,4 +150,68 @@ fn chunks() -> u8 {
     let mut large = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n");
     match large.push(&[65u8; 4096], 4096) { Ok(false) => {}, _ => return 190 }
     match large.push(b"\r\n1", 3) { Err(Status::PayloadTooLarge) => 0, _ => 191 }
+}
+
+fn dispatch<const N: usize>(app: &Router, data: &[u8; N]) -> u16 {
+    let req = request(data);
+    match app.recognize(&req) {
+        Ok(m) => m.handler,
+        Err(Status::Allow(_)) => 405,
+        Err(_) => 0,
+    }
+}
+
+fn nesting() -> u8 {
+    let inner = Router::new().route(b"/", get(1)).route(b"/x", get(2))
+        .route(b"/custom", get(3).fallback(4)).method_not_allowed_fallback(5)
+        .route(b"/y", get(6)).fallback(7);
+    let app = Router::new().route(b"/{a}/{b}", get(8)).nest(b"/api", inner)
+        .merge(Router::new().nest(b"/org/{id}", inner)).fallback(9);
+    if dispatch(&app, b"GET /api HTTP/1.1\r\n\r\n") != 1 { return 160; }
+    if dispatch(&app, b"GET /api/ HTTP/1.1\r\n\r\n") != 9 { return 161; }
+    if dispatch(&app, b"GET /apix HTTP/1.1\r\n\r\n") != 9 { return 162; }
+    if dispatch(&app, b"POST /api/x HTTP/1.1\r\n\r\n") != 5 { return 163; }
+    if dispatch(&app, b"POST /api/y HTTP/1.1\r\n\r\n") != 405 { return 164; }
+    if dispatch(&app, b"POST /api/custom HTTP/1.1\r\n\r\n") != 4 { return 165; }
+    if dispatch(&app, b"GET /api/z HTTP/1.1\r\n\r\n") != 7 { return 166; }
+    let req = request(b"POST /org/a%20b/foo HTTP/1.1\r\n\r\n");
+    match app.recognize(&req) {
+        Ok(m) => {
+            if m.handler != 7 { return 167; }
+            match m.path(b"id") { Ok(p) => if !p.is(b"a b") { return 168; }, Err(_) => return 169 }
+            match m.as_str() { Err(Status::NotFound) => {}, _ => return 170 }
+        }
+        Err(_) => return 171,
+    }
+    let deep = Router::new().nest(b"/v1", Router::new().nest(b"/svc", Router::new().fallback(11))
+        .fallback(12)).route(b"/v1/svc/info", get(13));
+    if dispatch(&deep, b"GET /v1/svc HTTP/1.1\r\n\r\n") != 11 { return 172; }
+    if dispatch(&deep, b"GET /v1/svc/info HTTP/1.1\r\n\r\n") != 13 { return 173; }
+    if dispatch(&deep, b"GET /v1/svc/other HTTP/1.1\r\n\r\n") != 11 { return 174; }
+    if dispatch(&deep, b"GET /v1/other HTTP/1.1\r\n\r\n") != 12 { return 175; }
+    match Router::new().nest(b"/{*all}", Router::new()).validate() {
+        Err(RouteError::InvalidPattern) => {}, _ => return 176,
+    }
+    0
+}
+
+fn roots() -> u8 {
+    let child = Router::new().route(b"/", get(10));
+    let app = Router::new().nest(b"/a", child.without_slash_route())
+        .nest(b"/b", child.without_root_route())
+        .nest(b"/c", child.add_slash_handler_to_root_route())
+        .nest(b"/d", child.route_root(get(11)));
+    if dispatch(&app, b"GET /a HTTP/1.1\r\n\r\n") != 10 { return 177; }
+    if dispatch(&app, b"GET /a/ HTTP/1.1\r\n\r\n") != 0 { return 178; }
+    if dispatch(&app, b"GET /b HTTP/1.1\r\n\r\n") != 0 { return 179; }
+    if dispatch(&app, b"GET /b/ HTTP/1.1\r\n\r\n") != 10 { return 180; }
+    if dispatch(&app, b"GET /c HTTP/1.1\r\n\r\n") != 10 { return 181; }
+    if dispatch(&app, b"GET /c/ HTTP/1.1\r\n\r\n") != 10 { return 182; }
+    if dispatch(&app, b"GET /d HTTP/1.1\r\n\r\n") != 11 { return 183; }
+    if dispatch(&app, b"GET /d/ HTTP/1.1\r\n\r\n") != 10 { return 184; }
+    let scoped = Router::new().nest(b"/a", Router::new().fallback(12).without_root_route());
+    if dispatch(&scoped, b"GET /a HTTP/1.1\r\n\r\n") != 0 { return 185; }
+    if dispatch(&scoped, b"GET /a/ HTTP/1.1\r\n\r\n") != 12 { return 186; }
+    if dispatch(&scoped, b"GET /a/x HTTP/1.1\r\n\r\n") != 12 { return 187; }
+    0
 }

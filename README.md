@@ -36,12 +36,19 @@ shows the dispatch function with optional JSON.
 - Static segments take precedence over `{name}`, then a final nonempty
   `{*tail}`. The router chooses the path before the method. Retrieve named
   captures with `matched.path(b"name")`. Escaped slashes decode after matching.
-- `merge` combines routers. `nest` prefixes child routes and maps a child
-  root to the prefix itself. Nested routers use the parent's fallback.
-  Configure `fallback` and `method_not_allowed_fallback` at the top level.
-  Duplicate methods, ambiguous captures, invalid patterns, nested custom
-  fallbacks and capacity errors fail validation.
-- The inline table holds 16 distinct paths, 128 bytes and 30 segments per
+- `merge` combines routers. By default `nest` maps the child's `/` to
+  the prefix itself. Configure the child with `without_slash_route()`
+  (default), `without_root_route()` (slash only),
+  `add_slash_handler_to_root_route()` (both), or `route_root(get(id))`
+  (a separate handler for the bare prefix). These builders return a
+  configured Router in place of Axum's separate Nested wrapper.
+- A child `fallback` handles unmatched descendants and follows the same
+  root policy. Prefix captures remain available, with no matched template.
+  A more specific path takes precedence. `method_not_allowed_fallback`
+  applies to routes already registered that lack a custom method fallback.
+- Duplicate methods, ambiguous captures, invalid patterns and capacity
+  errors fail validation. The table holds 16 entries including nested
+  fallback prefixes and separate slash routes, 128 bytes and 30 segments per
   pattern. Unmatched paths and methods have separate errors. A failed builder
   retains its first error and refuses dispatch.
 
