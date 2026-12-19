@@ -7,6 +7,7 @@ use ravel_json::Kind;
 pub struct RejectionText { bytes: [u8; 128], len: usize }
 
 impl RejectionText {
+    pub(crate) fn new() -> Self { RejectionText { bytes: [0u8; 128], len: 0 } }
     pub fn as_bytes(&self) -> &[u8; 128] { &self.bytes }
     pub fn len(&self) -> usize { self.len }
 
@@ -39,7 +40,7 @@ impl RejectionText {
         }
     }
 
-    fn push<const N: usize>(&mut self, bytes: &[u8; N]) {
+    pub(crate) fn push<const N: usize>(&mut self, bytes: &[u8; N]) {
         let mut i = 0usize;
         while i < N && self.len < 128 {
             self.bytes[self.len] = bytes[i];
@@ -47,7 +48,7 @@ impl RejectionText {
             i += 1;
         }
     }
-    fn decimal(&mut self, n: usize) {
+    pub(crate) fn decimal(&mut self, n: usize) {
         if n >= 10 { self.decimal(n / 10); }
         self.push(&[48 + (n % 10) as u8]);
     }
@@ -65,7 +66,7 @@ impl IntoResponse for RejectionText {
 
 impl JsonRejection {
     pub fn body_text(&self) -> RejectionText {
-        let mut out = RejectionText { bytes: [0u8; 128], len: 0 };
+        let mut out = RejectionText::new();
         match self {
             JsonRejection::MissingJsonContentType =>
                 out.push(b"Expected request with `Content-Type: application/json`"),

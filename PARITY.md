@@ -27,6 +27,13 @@ covered HTTP status and successful form response bytes, including
 duplicate names, malformed UTF-8 and optional list items. Error body
 text was outside this comparison.
 
+A second matrix used `try_from_uri_detailed` and
+`from_request_detailed` across six integer, text and sequence schemas.
+All 14,544 outcomes matched on status and, for failures, complete
+rejection text for Query and GET, HEAD and POST Form. The
+[rejection tests](tests/json.rt) check field names, indices, overflow,
+the original Ravel cause, body limits and media type failures.
+
 ## Nested services
 
 Compared 444 requests with Axum's `Router::oneshot` for explicit root
@@ -63,8 +70,10 @@ See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.
   key bytes. Framing failures terminate the stream without a close reply.
 * JSON syntax rejections include a diagnostic, line and byte column.
   Schema errors use shorter messages and include only short ASCII
-  paths. Typed form and
-  query extraction are limited to the documented flat data shapes.
+  paths. Typed forms and queries support flat records, repeated fields
+  and ordered pairs. Diagnostics omit submitted values for invalid
+  booleans and characters. Long names, custom decoders, aliases and
+  the order of multiple failures can differ from Axum.
 
 ## Reproducing the checks
 

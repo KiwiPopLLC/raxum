@@ -466,8 +466,43 @@ component fits 128 bytes after replacement, with 4096 bytes of shared
 text storage. Form responses have 130 document nodes, 4096 bytes of
 text storage and a 1792-byte encoded body limit. Numeric input uses
 Ravel decimal syntax after normalizing a leading plus and leading
-zeros. Nested objects, nested lists and field-path error messages
-remain unsupported.
+zeros. Integer fields reject decimals, exponents and negative unsigned
+input, including `-0`. Nested objects and nested lists remain unsupported.
+
+### Query and form rejections
+
+Use `Query::<T>::try_from_uri_detailed(&req)` or
+`Form::<T>::from_request_detailed(&req)` for structured errors.
+`QueryRejection` and `FormRejection` expose `status()`, `body_text()`
+and `IntoResponse`. The original `extract_parts()`, `extract()` and
+`try_from_uri()` methods still return `Status` on failure.
+
+```rattle
+use raxum::response::IntoResponse;
+use raxum_json::{Form, Query};
+
+fn search(req: &raxum::Request) -> raxum::Response {
+    match Query::<Search>::try_from_uri_detailed(req) {
+        Ok(Query(filters)) => Form(filters).into_response(),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+```
+
+A decode rejection carries a `FormError` with the Ravel error in
+`source`, optional decoded field name and zero-based index, and a
+`FormReason` for primitive conversions. For example, a bad second
+integer in a repeated `id` field produces a path of `id[1]`.
+Ordinary ASCII field names up to 36 bytes appear in the 128-byte
+message. Longer names and names with unusual punctuation are omitted
+from the response. Invalid booleans and characters report the expected
+type without echoing the submitted value.
+
+The decoder tracks the last field lookup and item visited. Custom
+decoders and aliases can report the last key probed for a missing
+field. With multiple invalid fields, Ravel can report a different
+first error because it visits fields in declaration order. See the
+[rejection tests](tests/json.rt) for limits, media types and examples.
 
 ### Listeners and connection limits
 

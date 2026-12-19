@@ -1,4 +1,5 @@
 //! Flat URL-encoded records. Keep tokens as text until a field requests a type.
+use crate::form_error::{Cursor, FormReason, QueryRejection, FormRejection};
 use raxum::{Request, Response, Status};
 use raxum::extract::{FromRequest, FromRequestParts, Raw};
 use raxum::response::IntoResponse;
@@ -12,8 +13,18 @@ pub struct Form<T>(pub T);
 
 impl<T: Deserialize> Query<T> {
     pub fn try_from_uri(req: &Request) -> Result<Self, Status> {
-        let raw = match req.raw_query() { Ok(v) => v, Err(e) => return Err(e) };
-        match decode(raw) { Ok(v) => Ok(Query(v)), Err(_) => Err(Status::BadRequest) }
+        match Self::try_from_uri_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
+    }
+
+    pub fn try_from_uri_detailed(req: &Request) -> Result<Self, QueryRejection> {
+        let raw = match req.raw_query() {
+            Ok(v) => v, Err(e) => return Err(QueryRejection::BytesRejection(e)),
+        };
+        let cursor = Cursor::new();
+        match decode(raw, &cursor) {
+            Ok(v) => Ok(Query(v)),
+            Err(e) => Err(QueryRejection::FailedToDeserializeQueryString(cursor.failure(e))),
+        }
     }
 }
 
@@ -25,12 +36,23 @@ impl<'a, T: Deserialize> FromRequestParts<'a> for Query<T> {
 impl<'a, T: Deserialize> FromRequest<'a> for Form<T> {
     type Rejection = Status;
     fn from_request(req: &'a Request) -> Result<Self, Status> {
-        let raw = match req.raw_form() { Ok(v) => v, Err(e) => return Err(e) };
-        match decode(core::Option::Some(raw)) {
+        match Self::from_request_detailed(req) { Ok(v) => Ok(v), Err(e) => Err(e.status()) }
+    }
+}
+
+impl<T: Deserialize> Form<T> {
+    pub fn from_request_detailed(req: &Request) -> Result<Self, FormRejection> {
+        let raw = match req.raw_form() {
+            Ok(v) => v,
+            Err(Status::UnsupportedMediaType) => return Err(FormRejection::InvalidFormContentType),
+            Err(e) => return Err(FormRejection::BytesRejection(e)),
+        };
+        let cursor = Cursor::new();
+        match decode(core::Option::Some(raw), &cursor) {
             Ok(v) => Ok(Form(v)),
-            Err(_) => if req.method() == Method::GET || req.method() == Method::HEAD {
-                Err(Status::BadRequest)
-            } else { Err(Status::UnprocessableEntity) },
+            Err(e) => if req.method() == Method::GET || req.method() == Method::HEAD {
+                Err(FormRejection::FailedToDeserializeForm(cursor.failure(e)))
+            } else { Err(FormRejection::FailedToDeserializeFormBody(cursor.failure(e))) },
         }
     }
 }
@@ -92,7 +114,7 @@ fn token(doc: &mut Document<66, 4096>, src: &[u8; 4096], mut i: usize, end: usiz
     doc.serialize_str(&out, written)
 }
 
-fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
+fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>, cursor: &Cursor) -> Result<T, Error> {
     let mut src = [0u8; 4096];
     let len = match raw {
         core::Option::None => 0usize,
@@ -130,7 +152,7 @@ fn decode<T: Deserialize>(raw: core::Option<Raw<'_>>) -> Result<T, Error> {
         groups.counts[g] += 1;
         at += 1;
     }
-    T::deserialize(&Field(root, View::Root(&groups)))
+    T::deserialize(&Field(root, View::Root(&groups), cursor))
 }
 
 // Map access groups equal decoded keys. Sequence access at the root
@@ -142,7 +164,7 @@ struct Groups { first: [usize; 32], group: [usize; 32], counts: [usize; 32], len
 enum View<'a> { Root(&'a Groups), Values(&'a Groups, usize), Pair(usize), Part, Path }
 
 #[derive(Drop)]
-struct Field<'a>(ValueRef<'a, 66, 4096>, View<'a>);
+struct Field<'a>(ValueRef<'a, 66, 4096>, View<'a>, &'a Cursor);
 
 impl<'a> Field<'a> {
     fn path(&self) -> bool { match self.1 { View::Path => true, _ => false } }
@@ -159,12 +181,26 @@ impl<'a> Field<'a> {
         Ok(self.0)
     }
 
-    fn number(&self) -> Result<Decimal, Error> {
+    fn number(&self, signed: bool, float: bool) -> Result<Decimal, Error> {
         let mut buf = [0u8; 128];
         let n = match self.copy_to(&mut buf) { Ok(v) => v, Err(e) => return Err(e) };
-        if n == 0 { return Err(Error::Number); }
+        if n == 0 {
+            self.2.reason(if float { FormReason::EmptyFloat } else { FormReason::EmptyInteger });
+            return Err(Error::Number);
+        }
+        self.2.reason(if float { FormReason::InvalidFloat } else { FormReason::InvalidDigit });
         let mut i = if buf[0] == b'+' || buf[0] == b'-' { 1usize } else { 0usize };
         if i == n || buf[i] < 48 || buf[i] > 57 { return Err(Error::Number); }
+        if !float {
+            if !signed && buf[0] == b'-' { return Err(Error::Number); }
+            let mut at = i;
+            while at < n {
+                if buf[at] < 48 || buf[at] > 57 { return Err(Error::Number); }
+                at += 1;
+            }
+            // Narrowing in the caller may still reject a well-formed integer.
+            self.2.reason(if buf[0] == b'-' { FormReason::Underflow } else { FormReason::Overflow });
+        }
         let mut j = if buf[0] == b'-' { 1usize } else { 0usize };
         while i + 1 < n && buf[i] == 48 && buf[i + 1] >= 48 && buf[i + 1] <= 57 { i += 1; }
         while i < n { buf[j] = buf[i]; j += 1; i += 1; }
@@ -173,17 +209,32 @@ impl<'a> Field<'a> {
 }
 
 macro_rules! numeric {
-    ($method:ident, $ty:ty) => {
+    ($method:ident, $ty:ty, $signed:expr, $float:expr) => {
         fn $method(&self) -> Result<$ty, Error> {
-            match self.number() { Ok(v) => v.$method(), Err(e) => Err(e) }
+            match self.number($signed, $float) { Ok(v) => v.$method(), Err(e) => Err(e) }
         }
     };
 }
 
 impl<'a> Deserializer for Field<'a> {
+    fn deserialize_value<T: Deserialize>(&self) -> Result<T, Error> {
+        // A rename or alias lookup can probe more keys after finding a
+        // match. Use the actual submitted name when decoding that value.
+        if let View::Values(groups, g) = self.1 {
+            if let Ok((key, _)) = self.0.get_entry(groups.first[g]) {
+                if let Ok(t) = key.as_str() { self.2.key(t.bytes(), t.len()); }
+            }
+        }
+        T::deserialize(self)
+    }
+
     fn deserialize_char<T, V: ravel::Visitor<T>>(&self, visitor: &mut V) -> Result<T, Error> {
         // A single path capture is exposed as a scalar even at the map root.
-        if !self.path() { return self.deserialize_str(visitor); }
+        if !self.path() {
+            if let Err(e) = self.scalar() { return Err(e); }
+            self.2.reason(FormReason::Character);
+            return self.deserialize_str(visitor);
+        }
         let value = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
         match char::deserialize(&value) {
             Ok(c) => visitor.visit_char(c), Err(e) => Err(e),
@@ -212,13 +263,14 @@ impl<'a> Deserializer for Field<'a> {
     }
     fn get<const N: usize>(&self, key: &[u8; N], len: usize) -> Result<Self, Error> {
         if self.path() {
-            return match self.0.get(key, len) { Ok(v) => Ok(Field(v, View::Path)), Err(e) => Err(e) };
+            return match self.0.get(key, len) { Ok(v) => Ok(Field(v, View::Path, self.2)), Err(e) => Err(e) };
         }
         if let View::Root(groups) = self.1 {
+            self.2.key(key, len);
             let mut i = 0usize;
             while i < groups.len {
                 let k = match self.0.get_entry(groups.first[i]) { Ok((v, _)) => v, Err(e) => return Err(e) };
-                if k.equals(key, len) { return Ok(Field(self.0, View::Values(groups, i))); }
+                if k.equals(key, len) { return Ok(Field(self.0, View::Values(groups, i), self.2)); }
                 i += 1;
             }
             return Err(Error::MissingKey);
@@ -229,12 +281,15 @@ impl<'a> Deserializer for Field<'a> {
         if let View::Root(groups) = self.1 {
             if i >= groups.len { return Err(Error::Index); }
             return match self.0.get_entry(groups.first[i]) {
-                Ok((k, _)) => Ok((Field(k, View::Part), Field(self.0, View::Values(groups, i)))),
+                Ok((k, _)) => {
+                    if let Ok(key) = k.as_str() { self.2.key(key.bytes(), key.len()); }
+                    Ok((Field(k, View::Part, self.2), Field(self.0, View::Values(groups, i), self.2)))
+                }
                 Err(e) => Err(e),
             };
         }
         if !self.path() { return Err(Error::TypeMismatch); }
-        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k, View::Path), Field(v, View::Path))), Err(e) => Err(e) }
+        match self.0.get_entry(i) { Ok((k,v)) => Ok((Field(k, View::Path, self.2), Field(v, View::Path, self.2))), Err(e) => Err(e) }
     }
     fn sequence_len(&self) -> Result<usize, Error> {
         match self.1 {
@@ -254,13 +309,14 @@ impl<'a> Deserializer for Field<'a> {
     }
     fn get_index(&self, mut i: usize) -> Result<Self, Error> {
         match self.1 {
-            View::Root(_) => if i < self.0.len() { Ok(Field(self.0, View::Pair(i))) } else { Err(Error::Index) },
+            View::Root(_) => if i < self.0.len() { Ok(Field(self.0, View::Pair(i), self.2)) } else { Err(Error::Index) },
             View::Values(groups, g) => {
+                self.2.element(i);
                 let mut at = groups.first[g];
                 while at < self.0.len() {
                     if groups.group[at] == g {
                         if i == 0 {
-                            return match self.0.get_entry(at) { Ok((_, v)) => Ok(Field(v, View::Part)), Err(e) => Err(e) };
+                            return match self.0.get_entry(at) { Ok((_, v)) => Ok(Field(v, View::Part, self.2)), Err(e) => Err(e) };
                         }
                         i -= 1;
                     }
@@ -269,11 +325,12 @@ impl<'a> Deserializer for Field<'a> {
                 Err(Error::Index)
             }
             View::Pair(at) => {
+                self.2.element(at);
                 let (k, v) = match self.0.get_entry(at) { Ok(pair) => pair, Err(e) => return Err(e) };
                 if i > 1 { return Err(Error::Index); }
-                Ok(Field(if i == 0 { k } else { v }, View::Part))
+                Ok(Field(if i == 0 { k } else { v }, View::Part, self.2))
             }
-            View::Path => match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, View::Path)), Err(e) => Err(e) },
+            View::Path => match self.0.get_entry(i) { Ok((_, v)) => Ok(Field(v, View::Path, self.2)), Err(e) => Err(e) },
             View::Part => Err(Error::TypeMismatch),
         }
     }
@@ -284,17 +341,18 @@ impl<'a> Deserializer for Field<'a> {
         match self.scalar() { Ok(v) => v.as_str(), Err(e) => Err(e) }
     }
     fn as_bool(&self) -> Result<bool, Error> {
+        self.2.reason(FormReason::Boolean);
         let v = match self.scalar() { Ok(v) => v, Err(e) => return Err(e) };
         if v.equals(b"true", 4) || (!self.path() && v.equals(b"on", 2)) { return Ok(true); }
         if v.equals(b"false", 5) { return Ok(false); }
         Err(Error::TypeMismatch)
     }
-    numeric!(as_u64, u64);
-    numeric!(as_i64, i64);
-    numeric!(as_u128, u128);
-    numeric!(as_i128, i128);
-    numeric!(as_f32, f32);
-    numeric!(as_f64, f64);
+    numeric!(as_u64, u64, false, false);
+    numeric!(as_i64, i64, true, false);
+    numeric!(as_u128, u128, false, false);
+    numeric!(as_i128, i128, true, false);
+    numeric!(as_f32, f32, true, true);
+    numeric!(as_f64, f64, true, true);
 }
 
 #[derive(Drop)]
@@ -432,7 +490,8 @@ impl<T: Deserialize> Path<T> {
         }
         if let Err(_) = doc.end() { return Err(Status::Internal); }
         let root = match doc.root() { Ok(v) => v, _ => return Err(Status::Internal) };
-        match T::deserialize(&Field(root, View::Path)) {
+        let cursor = Cursor::new();
+        match T::deserialize(&Field(root, View::Path, &cursor)) {
             Ok(v) => Ok(Path(v)),
             Err(Error::Index) => Err(Status::Internal),
             Err(_) => Err(Status::BadRequest),

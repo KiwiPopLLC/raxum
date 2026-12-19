@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let rc = form_errors(); if rc != 0 { return rc; }
     let result = lists(); if result != 0 { return result; }
     let rc = rejections(); if rc != 0 { return rc; }
     let rc = limits(); if rc != 0 { return rc; }
@@ -533,4 +534,62 @@ fn lists() -> u8 {
         b"GET /?%FF=x&%FF=y HTTP/1.1\r\n\r\n",
         b"%EF%BF%BD=x&%EF%BF%BD=y", 200, true) { return 210; }
     0
+}
+
+fn parse_request<const N: usize>(wire: &[u8; N]) -> Result<Request, ()> {
+    let mut req = Request::new();
+    match req.push(wire, N) { Ok(true) => Ok(req), _ => Err(()) }
+}
+
+ravel::record! {
+    struct Filter {
+        #[ravel(alias = "old")]
+        count: u8,
+        enabled: bool,
+    }
+}
+
+fn form_errors() -> u8 {
+    use raxum_json::{FormRejection, QueryRejection, FormReason};
+    let query = match parse_request(b"GET /?x=1&x=&x=256 HTTP/1.1\r\n\r\n") {
+        Ok(r) => r, _ => return 211,
+    };
+    let err = match Query::<Numbers>::try_from_uri_detailed(&query) { Err(e) => e, _ => return 212 };
+    if err.status().as_u16() != 400 { return 213; }
+    match &err {
+        QueryRejection::FailedToDeserializeQueryString(data) => {
+            match &data.field { core::Option::Some(t) => if !text(t, b"x") { return 214; }, _ => return 215 }
+            if let core::Option::Some(2) = &data.index {} else { return 216; }
+            if let ravel::Error::Number = &data.source {} else { return 217; }
+            if let FormReason::Overflow = data.reason {} else { return 218; }
+        }
+        _ => return 219,
+    }
+    if !tail(&err.into_response(), b"\r\n\r\nFailed to deserialize query string: x[2]: number too large to fit in target type") { return 220; }
+
+    let mut body = match parse_request(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\ncount=-0") {
+        Ok(r) => r, _ => return 221,
+    };
+    let e = match Form::<Filter>::from_request_detailed(&body) { Err(e) => e, _ => return 222 };
+    if e.status().as_u16() != 422 || !tail(&e.into_response(), b"\r\n\r\nFailed to deserialize form body: count: invalid digit found in string") { return 223; }
+    let app = raxum::Router::new().route(b"/", raxum::routing::any(1))
+        .layer(raxum::extract::DefaultBodyLimit::max(2));
+    let m = match app.recognize_mut(&mut body) { Ok(m) => m, _ => return 224 };
+    match Form::<Filter>::from_request_detailed(m.request()) {
+        Err(FormRejection::BytesRejection(Status::PayloadTooLarge)) => {}, _ => return 225,
+    }
+    let head = match parse_request(b"HEAD /?old=3 HTTP/1.1\r\n\r\n") { Ok(r) => r, _ => return 226 };
+    let e = match Form::<Filter>::from_request_detailed(&head) { Err(e) => e, _ => return 227 };
+    if e.status().as_u16() != 400 || !tail(&e.into_response(), b"\r\n\r\nFailed to deserialize form: missing field `enabled`") { return 228; }
+    let bad = match parse_request(b"GET /?count=3&enabled=private HTTP/1.1\r\n\r\n") { Ok(r) => r, _ => return 229 };
+    let e = match Query::<Filter>::try_from_uri_detailed(&bad) { Err(e) => e, _ => return 230 };
+    if !tail(&e.into_response(), b"\r\n\r\nFailed to deserialize query string: enabled: expected \"true\", \"on\" or \"false\"") { return 231; }
+    let other = match parse_request(b"POST / HTTP/1.1\r\nContent-Type: text/plain\r\n\r\n") { Ok(r) => r, _ => return 232 };
+    match Form::<Filter>::from_request_detailed(&other) {
+        Err(FormRejection::InvalidFormContentType) => {}, _ => return 233,
+    }
+    let ok = match parse_request(b"GET /?old=3&enabled=on HTTP/1.1\r\n\r\n") { Ok(r) => r, _ => return 234 };
+    match Query::<Filter>::try_from_uri_detailed(&ok) {
+        Ok(Query(v)) => if v.count == 3 && v.enabled { 0 } else { 235 }, _ => 236,
+    }
 }
