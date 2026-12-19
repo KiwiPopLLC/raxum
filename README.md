@@ -195,3 +195,5 @@ Use [crates-http](crates-http) for the HTTP loopback tests and
 Both need a sibling Rokio checkout with `task::JoinSet`.
 Use [crates-hello](crates-hello) as the manifest for the network example.
 The executable prints its chosen loopback port and serves until stopped.
+
+`response::IntoResponse` accepts `()`, byte arrays, borrowed byte arrays, `Html { body }` and `Result<T, E>` where both variants convert to responses. Arrays use `application/octet-stream`. HTML uses UTF-8. The 2048-byte limit includes headers.

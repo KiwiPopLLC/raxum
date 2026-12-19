@@ -1,3 +1,4 @@
+use raxum::response::{IntoResponse, Html};
 use raxum::{Request, Status, Router, Response};
 use raxum::routing::{get, post, any, on, MethodFilter, RouteError};
 
@@ -8,6 +9,12 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
 }
 
 fn main() -> u8 {
+    let ok: Result<Html<'_, 2>, Status> = Ok(Html { body: b"hi" });
+    if ok.into_response().len != Response::html(b"hi", 2).len { return 214; }
+    let err: Result<(), Status> = Err(Status::Internal);
+    if err.into_response().bytes[9] != b'5' { return 215; }
+    if b"hi".into_response().len != [0u8; 2].into_response().len { return 216; }
+    if ().into_response().bytes[9] != b'2' { return 217; }
     let methods = on(MethodFilter::GET.or(MethodFilter::QUERY), 91).merge(post(92));
     let router = Router::new().route(b"/read", methods);
     let query = request(b"QUERY /read HTTP/1.1\r\n\r\n");

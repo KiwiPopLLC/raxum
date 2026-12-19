@@ -164,3 +164,32 @@ impl Redirect {
         Response::builder().status(308).header(b"Location", location).body(b"", 0)
     }
 }
+
+impl IntoResponse for () {
+    fn into_response(self) -> Response { Response::builder().body(b"", 0) }
+}
+
+impl<T: IntoResponse + Drop, E: IntoResponse + Drop> IntoResponse for Result<T, E> {
+    fn into_response(self) -> Response {
+        match self { Ok(body) => body.into_response(), Err(error) => error.into_response() }
+    }
+}
+
+impl<const N: usize> IntoResponse for [u8; N] {
+    fn into_response(self) -> Response {
+        Response::builder().header(b"Content-Type", b"application/octet-stream").body(&self, N)
+    }
+}
+
+impl<'a, const N: usize> IntoResponse for &'a [u8; N] {
+    fn into_response(self) -> Response {
+        Response::builder().header(b"Content-Type", b"application/octet-stream").body(self, N)
+    }
+}
+
+#[derive(Drop)]
+pub struct Html<'a, const N: usize> { pub body: &'a [u8; N] }
+
+impl<'a, const N: usize> IntoResponse for Html<'a, N> {
+    fn into_response(self) -> Response { Response::html(self.body, N) }
+}
