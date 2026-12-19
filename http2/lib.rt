@@ -1,0 +1,327 @@
+//! Buffered HTTP/2 over a connected Rokio stream. nghttp2 handles the
+//! preface, HPACK, frame validation, flow control and stream lifecycle.
+mod ffi;
+use ffi::*;
+use raxum::{Request, Response, Service, Status};
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use core::mem::addr;
+
+#[derive(Copy, Drop)]
+struct Slot {
+    id: i32, ready: bool, sent: bool, bad: bool, large: bool, headers_done: bool,
+    method: [u8; 32], m: usize, path: [u8; 4096], p: usize,
+    headers: [u8; 4096], h: usize, body: [u8; 4096], n: usize, offset: usize,
+}
+const EMPTY: Slot = Slot {
+    id: 0, ready: false, sent: false, bad: false, large: false, headers_done: false,
+    method: [0; 32], m: 0, path: [0; 4096], p: 0, headers: [0; 4096], h: 0,
+    body: [0; 4096], n: 0, offset: 0,
+};
+
+#[derive(Drop)]
+struct Streams { slots: [Slot; 8] }
+impl Streams {
+    fn find(&self, id: i32) -> usize {
+        let mut i = 0usize;
+        while i < 8 && self.slots[i].id != id { i += 1; }
+        i
+    }
+}
+
+// Only callbacks use this helper, within the span nghttp2 passed them.
+unsafe fn byte(p: *const u8, i: usize) -> u8 {
+    unsafe { *core::with_addr(p, addr(p) + i) }
+}
+fn equal<const N: usize, const M: usize>(buf: &[u8; N], at: usize, n: usize, text: &[u8; M]) -> bool {
+    if n != M || at > N || n > N - at { return false; }
+    let mut i = 0usize;
+    while i < n {
+        if buf[at + i] != text[i] { return false; }
+        i += 1;
+    }
+    true
+}
+impl Slot {
+    fn field(&mut self, k: &[u8; 4096], n: usize, v: &[u8; 4096], len: usize) {
+        if self.headers_done { self.bad = true; return; }
+        if equal(k, 0, n, b":method") {
+            if len > 32 { self.bad = true; return; }
+            while self.m < len { self.method[self.m] = v[self.m]; self.m += 1; }
+            return;
+        }
+        if equal(k, 0, n, b":path") {
+            self.path = *v; self.p = len; return;
+        }
+        if equal(k, 0, n, b":scheme") || equal(k, 0, n, b"content-length") { return; }
+        if self.h + n + len + 4 > 4096 { self.large = true; return; }
+        let mut i = 0usize;
+        if equal(k, 0, n, b":authority") {
+            while i < 4 { self.headers[self.h] = b"host"[i]; self.h += 1; i += 1; }
+        } else {
+            if k[0] == b':' { self.bad = true; return; }
+            while i < n { self.headers[self.h] = k[i]; self.h += 1; i += 1; }
+        }
+        self.headers[self.h] = 58; self.headers[self.h+1] = 32; self.h += 2;
+        i = 0;
+        while i < len { self.headers[self.h] = v[i]; self.h += 1; i += 1; }
+        self.headers[self.h] = 13; self.headers[self.h+1] = 10; self.h += 2;
+    }
+
+    fn request(&self) -> Result<Request, Status> {
+        if self.large { return Err(Status::PayloadTooLarge); }
+        if self.bad || self.m == 0 || self.p == 0 { return Err(Status::BadRequest); }
+        let mut r = Request::new();
+        if let Err(e) = r.push(&self.method, self.m) { return Err(e); }
+        if let Err(e) = r.push(b" ", 1) { return Err(e); }
+        if let Err(e) = r.push(&self.path, self.p) { return Err(e); }
+        if let Err(e) = r.push(b" HTTP/1.1\r\n", 11) { return Err(e); }
+        if let Err(e) = r.push(&self.headers, self.h) { return Err(e); }
+        let mut len = *b"content-length: 0000\r\n\r\n";
+        let mut n = self.n;
+        let mut i = 20usize;
+        while i > 16 { i -= 1; len[i] = 48 + (n % 10) as u8; n /= 10; }
+        if let Err(e) = r.push(&len, 24) { return Err(e); }
+        if self.n > 0 { if let Err(e) = r.push(&self.body, self.n) { return Err(e); } }
+        if r.is_complete() { Ok(r) } else { Err(Status::BadRequest) }
+    }
+}
+
+// The callbacks below are invoked only inside receive or flush. Each call
+// borrows Streams exclusively, and no foreign pointers escape the callback.
+extern "C" fn header(s: *mut u8, f: *const u8, name: *const u8, n: usize,
+    value: *const u8, len: usize, flags: u8, user: *mut u8) -> i32 {
+    let id = unsafe { (*(f as *const Frame)).stream };
+    let streams = unsafe { &mut *(user as *mut Streams) };
+    let mut i = streams.find(id);
+    if i == 8 {
+        i = streams.find(0);
+        if i == 8 { return -521; }
+        streams.slots[i].id = id;
+    }
+    let a = &mut streams.slots[i];
+    if n == 0 || n > 4096 || len > 4096 { a.large = true; return 0; }
+    if a.large || a.bad { return 0; }
+    let mut k = [0u8; 4096];
+    let mut v = [0u8; 4096];
+    let mut j = 0usize;
+    while j < n { k[j] = unsafe { byte(name, j) }; j += 1; }
+    j = 0;
+    while j < len {
+        let b = unsafe { byte(value, j) };
+        if b == 0 || b == 10 || b == 13 { a.bad = true; return 0; }
+        v[j] = b;
+        j += 1;
+    }
+    a.field(&k, n, &v, len);
+    0
+}
+
+extern "C" fn data(s: *mut u8, flags: u8, id: i32, buf: *const u8, n: usize, user: *mut u8) -> i32 {
+    let streams = unsafe { &mut *(user as *mut Streams) };
+    let i = streams.find(id);
+    if i == 8 { return 0; }
+    let a = &mut streams.slots[i];
+    if n > 4096 - a.n { a.large = true; return 0; }
+    let mut j = 0usize;
+    while j < n { a.body[a.n] = unsafe { byte(buf, j) }; a.n += 1; j += 1; }
+    0
+}
+
+extern "C" fn frame(s: *mut u8, f: *const u8, user: *mut u8) -> i32 {
+    let hd = unsafe { &*(f as *const Frame) };
+    if hd.kind != 0 && hd.kind != 1 { return 0; }
+    let streams = unsafe { &mut *(user as *mut Streams) };
+    let i = streams.find(hd.stream);
+    if i < 8 {
+        streams.slots[i].headers_done = true;
+        if hd.flags & 1 != 0 { streams.slots[i].ready = true; }
+    }
+    0
+}
+
+extern "C" fn closed(s: *mut u8, id: i32, code: u32, user: *mut u8) -> i32 {
+    if addr(user) == 0 { return 0; }
+    let streams = unsafe { &mut *(user as *mut Streams) };
+    let i = streams.find(id);
+    if i < 8 { streams.slots[i] = EMPTY; }
+    0
+}
+
+extern "C" fn provide(s: *mut u8, id: i32, p: *mut u8, n: usize, flags: *mut u32,
+    src: *mut u8, user: *mut u8) -> isize {
+    let streams = unsafe { &mut *(user as *mut Streams) };
+    let i = streams.find(id);
+    if i == 8 { return -521; }
+    let a = &mut streams.slots[i];
+    let mut j = 0usize;
+    while j < n && a.offset < a.n {
+        unsafe { *core::with_addr(p, addr(p) + j) = a.body[a.offset]; }
+        a.offset += 1; j += 1;
+    }
+    if a.offset == a.n { unsafe { *flags = 1; } }
+    j as isize
+}
+
+struct Session { ptr: *mut u8 }
+impl Drop for Session {
+    fn drop(&mut self) { unsafe { nghttp2_session_del(self.ptr); } }
+}
+impl Session {
+    fn new() -> Result<Self, isize> {
+        let mut cb = 0 as *mut u8;
+        let mut ptr = 0 as *mut u8;
+        // Session creation copies the callbacks. Release the table on both paths.
+        unsafe {
+            if nghttp2_session_callbacks_new(&raw mut cb) != 0 { return Err(-12); }
+            nghttp2_session_callbacks_set_on_header_callback(cb, header);
+            nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cb, data);
+            nghttp2_session_callbacks_set_on_frame_recv_callback(cb, frame);
+            nghttp2_session_callbacks_set_on_stream_close_callback(cb, closed);
+            let rc = nghttp2_session_server_new(&raw mut ptr, cb, 0 as *mut u8);
+            nghttp2_session_callbacks_del(cb);
+            if rc != 0 { return Err(-12); }
+        }
+        let session = Session { ptr };
+        // SETTINGS_MAX_CONCURRENT_STREAMS and SETTINGS_MAX_HEADER_LIST_SIZE.
+        let settings = [3u32, 8, 6, 4096];
+        if unsafe { nghttp2_submit_settings(ptr, 0, &raw const settings[0], 2) } != 0 { return Err(-12); }
+        Ok(session)
+    }
+
+    fn receive(&mut self, streams: &mut Streams, buf: &[u8; 8192], n: usize) -> Result<(), isize> {
+        if n > 8192 { return Err(-22); }
+        unsafe {
+            nghttp2_session_set_user_data(self.ptr, streams as *mut Streams as *mut u8);
+            let rc = nghttp2_session_mem_recv(self.ptr, &raw const buf[0], n);
+            nghttp2_session_set_user_data(self.ptr, 0 as *mut u8);
+            if rc != n as isize { return Err(-71); }
+        }
+        Ok(())
+    }
+
+    async fn flush<I: AsyncWrite>(&mut self, streams: &mut Streams, io: &mut I) -> Result<(), isize> {
+        loop {
+            let mut p = 0 as *const u8;
+            // nghttp2 owns the frame until the next session call. No reference
+            // into the session is used once the next frame is requested.
+            let count = unsafe {
+                nghttp2_session_set_user_data(self.ptr, streams as *mut Streams as *mut u8);
+                let rc = nghttp2_session_mem_send(self.ptr, &raw mut p);
+                nghttp2_session_set_user_data(self.ptr, 0 as *mut u8);
+                rc
+            };
+            if count == 0 { return Ok(()); }
+            if count < 0 { return Err(-71); }
+            let mut at = 0usize;
+            while at < count as usize {
+                let mut buf = [0u8; 4096];
+                let mut i = 0usize;
+                while i < 4096 && at < count as usize {
+                    buf[i] = unsafe { byte(p, at) }; i += 1; at += 1;
+                }
+                if let Err(e) = io.write_all(&buf, i).await { return Err(e); }
+            }
+        }
+    }
+}
+
+fn excluded(bytes: &[u8; 2048], start: usize, n: usize) -> bool {
+    equal(bytes, start, n, b"connection") || equal(bytes, start, n, b"keep-alive")
+        || equal(bytes, start, n, b"transfer-encoding") || equal(bytes, start, n, b"upgrade")
+        || equal(bytes, start, n, b"proxy-connection")
+}
+
+impl Session {
+    fn respond(&mut self, a: &mut Slot, mut r: Response) -> Result<(), isize> {
+        if r.len < 14 || r.len > 2048 || !equal(&r.bytes, 0, 9, b"HTTP/1.1 ") { return Err(-71); }
+        let mut fields = [Header { key: &raw const b":status"[0], value: &raw const r.bytes[9],
+            key_len: 7, len: 3, flags: 0 }; 64];
+        let mut count = 1usize;
+        let mut i = 12usize;
+        while i + 1 < r.len && r.bytes[i] != 13 { i += 1; }
+        i += 2;
+        loop {
+            if i + 1 >= r.len { return Err(-71); }
+            if r.bytes[i] == 13 && r.bytes[i+1] == 10 { i += 2; break; }
+            let start = i;
+            while i < r.len && r.bytes[i] != 58 {
+                if r.bytes[i] >= 65 && r.bytes[i] <= 90 { r.bytes[i] += 32; }
+                i += 1;
+            }
+            let n = i - start;
+            if n == 0 || i >= r.len { return Err(-71); }
+            i += 1;
+            while i < r.len && r.bytes[i] == 32 { i += 1; }
+            let val = i;
+            while i < r.len && r.bytes[i] != 13 { i += 1; }
+            if i + 1 >= r.len || r.bytes[i+1] != 10 { return Err(-71); }
+            if !excluded(&r.bytes, start, n) {
+                if count == 64 { return Err(-28); }
+                fields[count] = Header { key: &raw const r.bytes[start], value: &raw const r.bytes[val],
+                    key_len: n, len: i - val, flags: 0 };
+                count += 1;
+            }
+            i += 2;
+        }
+        a.n = 0;
+        while i < r.len { a.body[a.n] = r.bytes[i]; a.n += 1; i += 1; }
+        a.sent = true;
+        let provider = Provider { source: 0, read: provide };
+        let body = if a.n > 0 { &raw const provider as *const u8 } else { 0 as *const u8 };
+        // Flags zero requests copies of all name and value bytes. The copied
+        // provider uses stream ID lookup, never an address into this frame.
+        let rc = unsafe { nghttp2_submit_response(self.ptr, a.id, &raw const fields[0] as *const u8, count, body) };
+        if rc == 0 { Ok(()) } else { Err(-71) }
+    }
+}
+
+async fn dispatch<S: core::any::Any + core::Copy + Drop, F: Future<Output = Response> + Drop + 'static>(
+    service: Service<S, F>, id: i32, request: Result<Request, Status>) -> (i32, Response) {
+    let response = match request {
+        Ok(r) => service.call(r).await,
+        Err(e) => Response::error(e),
+    };
+    (id, response)
+}
+
+/// Serve a prior-knowledge connection. Stream state is local to the future.
+/// Dropping the future frees the session. The caller owns and closes the I/O.
+pub async fn serve_connection<I: AsyncRead + AsyncWrite, S: core::any::Any + core::Copy + Drop,
+    F: Future<Output = Response> + Drop + 'static>(io: &mut I, service: &Service<S, F>) -> Result<(), isize> {
+    let mut session = match Session::new() { Ok(v) => v, Err(e) => return Err(e) };
+    let mut streams = Streams { slots: [EMPTY; 8] };
+    let mut buf = [0u8; 8192];
+    let mut jobs = rokio::task::JoinSet::<(i32, Response)>::with_capacity::<8>();
+    loop {
+        let mut i = 0usize;
+        while i < 8 && jobs.len() < 8 {
+            let a = &mut streams.slots[i];
+            if a.ready && !a.sent {
+                a.ready = false;
+                if let Err(e) = jobs.spawn(dispatch(service.copy(), a.id, a.request())) { return Err(e); }
+            }
+            i += 1;
+        }
+        if let Err(e) = session.flush(&mut streams, io).await { return Err(e); }
+        if unsafe { nghttp2_session_want_read(session.ptr) } == 0 && jobs.is_empty() { return Ok(()); }
+        let received = if jobs.is_empty() { io.read(&mut buf).await } else {
+            match rokio::future::select(jobs.join_next(), io.read(&mut buf), true).await {
+                rokio::future::Either::First(core::Option::Some(Ok((id, response)))) => {
+                    // Reset streams may have been retired while the service ran.
+                    // Stream IDs never repeat within a session.
+                    let slot = streams.find(id);
+                    if slot < 8 {
+                        if let Err(_) = session.respond(&mut streams.slots[slot], response) {
+                            if unsafe { nghttp2_submit_rst_stream(session.ptr, 0, id, 2) } != 0 { return Err(-71); }
+                        }
+                    }
+                    continue;
+                }
+                rokio::future::Either::First(_) => return Err(-5),
+                rokio::future::Either::Second(result) => result,
+            }
+        };
+        let n = match received { Ok(0) => return Ok(()), Ok(n) => n, Err(e) => return Err(e) };
+        if let Err(e) = session.receive(&mut streams, &buf, n) { return Err(e); }
+    }
+}

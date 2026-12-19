@@ -102,6 +102,17 @@ sorted offers and response protocol headers, including repeated headers,
 empty list elements, shared prefixes, a 128-byte name and replacement
 of a manual selection by a server preference list.
 
+## HTTP/2
+
+Compared the [HTTP/2 fixture](http2/tests.rt) with Axum using a Node
+HTTP/2 client. Across four connections each server completed 344 responses.
+A fast request finished before a simultaneous slow request. Checks covered
+HEAD, missing routes, rejected methods, an oversized POST, a reset followed
+by connection reuse and batches of eight binary echoes with repeated headers.
+Compared status and payload except for the 413 response, where only the
+status was checked. Both servers also accepted new connections after
+malformed client prefaces.
+
 ## Remaining differences
 
 * Path capture names and decoded values fit 128 bytes each. The path
@@ -114,8 +125,9 @@ of a manual selection by a server preference list.
   a dispatcher with explicit IDs and argument counts. Extractors run
   synchronously on buffered requests. General Tower service composition
   and Rust procedural macros are unavailable.
-* The Rokio adapter supports HTTP/1.x. HTTP/2 and
-  built-in TLS are unavailable. The buffered request path still has a
+* The default Rokio adapter supports HTTP/1.x. The optional
+  [HTTP/2 adapter](http2/README.md) accepts prior-knowledge connections.
+  Built-in TLS and automatic protocol selection are unavailable. The buffered request path still has a
   4096-byte ceiling even with the extractor limit disabled. Use the
   streaming API for larger transfers.
 * HTTP/1.1 WebSocket callbacks take a function and optional owned context.

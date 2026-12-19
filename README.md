@@ -349,8 +349,9 @@ Transfer-Encoding, Host, Connection and Trailer are rejected as trailers.
 Additional transfer codings are unsupported. The head, decoded body
 and trailer lines each have a 4,096-byte limit and share 8,192 bytes
 of storage. Responses
-fit 2,048 bytes including headers. Streaming router handlers, TLS and
-HTTP/2 remain open.
+fit 2,048 bytes including headers. The optional [HTTP/2 adapter](http2/README.md) serves
+multiplexed requests through the same router. It requires libnghttp2.
+Automatic TLS negotiation and streaming router handlers remain open.
 
 The integration tests require sibling checkouts named `rokio`, `ravel` and
 `ravel-json`. The [router tests](tests/main.rt) cover path precedence,
