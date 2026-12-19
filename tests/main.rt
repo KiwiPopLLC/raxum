@@ -15,6 +15,18 @@ fn main() -> u8 {
     if err.into_response().bytes[9] != b'5' { return 215; }
     if b"hi".into_response().len != [0u8; 2].into_response().len { return 216; }
     if ().into_response().bytes[9] != b'2' { return 217; }
+    let form = request(b"HEAD /a?q=a+b%2B HTTP/1.1\r\n\r\n");
+    match form.form(b"q") { Ok(p) => if !p.is(b"a b+") { return 218; }, _ => return 219 }
+    match form.original_uri() { Ok(u) => if !u.is(b"/a?q=a+b%2B") { return 220; }, _ => return 221 }
+    match form.raw_query() {
+        Ok(core::Option::Some(q)) => if !q.is(b"q=a+b%2B") { return 222; }, _ => return 223,
+    }
+    match request(b"GET /? HTTP/1.1\r\n\r\n").raw_query() {
+        Ok(core::Option::Some(q)) => if q.len() != 0 { return 224; }, _ => return 225,
+    }
+    match request(b"GET / HTTP/1.1\r\n\r\n").raw_query() {
+        Ok(core::Option::None) => {}, _ => return 226,
+    }
     let methods = on(MethodFilter::GET.or(MethodFilter::QUERY), 91).merge(post(92));
     let router = Router::new().route(b"/read", methods);
     let query = request(b"QUERY /read HTTP/1.1\r\n\r\n");

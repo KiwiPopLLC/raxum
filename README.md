@@ -197,3 +197,5 @@ Use [crates-hello](crates-hello) as the manifest for the network example.
 The executable prints its chosen loopback port and serves until stopped.
 
 `response::IntoResponse` accepts `()`, byte arrays, borrowed byte arrays, `Html { body }` and `Result<T, E>` where both variants convert to responses. Arrays use `application/octet-stream`. HTML uses UTF-8. The 2048-byte limit includes headers.
+
+`Request::original_uri`, `raw_query` and `raw_form` borrow undecoded request bytes. `raw_query` distinguishes absence from a trailing `?`. Forms read the query for GET and HEAD, following [Axum b04b298](https://github.com/tokio-rs/axum/blob/b04b298/axum/src/extract/raw_form.rs). Published Axum 0.8.9 applies this rule only to GET. Other methods require a URL-encoded form body.
