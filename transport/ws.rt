@@ -129,3 +129,85 @@ impl<I: AsyncRead + AsyncWrite + Drop> WebSocket<I> {
         }
     }
 }
+
+use rokio::sync::oneshot;
+use core::Option;
+
+/// Register a callback from an ordinary router handler. The stream type
+/// is inferred from the callback and must match the serving listener.
+pub trait UpgradeExt {
+    fn on_upgrade<I, F>(self, callback: fn(WebSocket<I>) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, F: Future<Output = ()> + Drop + 'static;
+    fn on_upgrade_with<I, C, F>(self, context: C, callback: fn(WebSocket<I>, C) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, C: Drop + 'static,
+            F: Future<Output = ()> + Drop + 'static;
+}
+
+#[derive(Drop)]
+struct Handoff<I: Drop + 'static> {
+    upgrade: WebSocketUpgrade,
+    tx: oneshot::Sender<'static, WebSocket<I>>,
+}
+
+async fn deliver<I: Drop + 'static, C: Drop + 'static, F: Future<Output = ()> + Drop + 'static>(
+    rx: oneshot::Receiver<'static, WebSocket<I>>, context: C, callback: fn(WebSocket<I>, C) -> F) {
+    // Replacing the response, canceling the request or failing the flush
+    // drops the sole sender. Never invoke user code on these paths.
+    if let Ok(socket) = rx.await { callback(socket, context).await; }
+}
+
+async fn plain<I: Drop + 'static, F: Future<Output = ()> + Drop + 'static>(
+    socket: WebSocket<I>, callback: fn(WebSocket<I>) -> F) {
+    callback(socket).await;
+}
+
+impl UpgradeExt for WebSocketUpgrade {
+    fn on_upgrade<I, F>(self, callback: fn(WebSocket<I>) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, F: Future<Output = ()> + Drop + 'static {
+        self.on_upgrade_with(callback, plain::<I, F>)
+    }
+
+    fn on_upgrade_with<I, C, F>(self, context: C, callback: fn(WebSocket<I>, C) -> F) -> Response
+        where I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static, C: Drop + 'static,
+            F: Future<Output = ()> + Drop + 'static {
+        let (tx, rx) = match oneshot::owned_channel::<WebSocket<I>>() {
+            Ok(pair) => pair, Err(_) => return Response::error(Status::Internal),
+        };
+        let mut response = self.response();
+        if let Err(_) = response.extensions_mut().insert(Handoff { upgrade: self, tx }) {
+            return Response::error(Status::Internal);
+        }
+        let handle = rokio::spawn(deliver(rx, context, callback));
+        if handle.is_finished() { return Response::error(Status::Internal); }
+        response
+    }
+}
+
+pub(super) fn offer(req: &Request) -> Option<WebSocketUpgrade> {
+    if !req.requests_websocket() { return None; }
+    match WebSocketUpgrade::from_request_parts(req) {
+        Ok(ws) => Some(ws), Err(_) => None,
+    }
+}
+
+pub(super) fn switching(response: &Response) -> bool {
+    response.len >= 12 && response.bytes[9] == b'1' && response.bytes[10] == b'0' && response.bytes[11] == b'1'
+}
+
+pub(super) async fn switch<I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static>(
+    mut stream: I, input: Pending, original: Option<WebSocketUpgrade>, mut response: Response) {
+    if let Some(offer) = original {
+        if let Some(pending) = response.extensions_mut().remove::<Handoff<I>>() {
+            if !pending.tx.is_closed() && offer.same_offer(&pending.upgrade)
+                && pending.upgrade.accepts_response(&response) {
+                if let Err(_) = respond(&mut stream, &response).await { return; }
+                let decoder = pending.upgrade.decoder();
+                let _ = pending.tx.send(WebSocket { io: stream, input, upgrade: pending.upgrade,
+                    decoder, sent_close: false, done: false });
+                return;
+            }
+        }
+    }
+    // A bare 101 or a callback for a different transport cannot take this socket.
+    respond(&mut stream, &Response::error(Status::Internal)).await;
+}

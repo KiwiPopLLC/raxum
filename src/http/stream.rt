@@ -41,6 +41,7 @@ impl BodyDecoder {
         req.headers = self.req.headers;
         req.head = self.req.head;
         req.persistent = self.req.persistent;
+        req.websocket = self.req.websocket;
         while req.used < req.head {
             req.bytes[req.used] = self.req.bytes[req.used];
             req.used += 1;

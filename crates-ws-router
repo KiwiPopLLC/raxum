@@ -1,0 +1,9 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rokio ../rokio/src/lib.rt core os
+raxum src/lib.rt core
+ravel ../ravel/src/lib.rt core
+ravel_json ../ravel-json/src/lib.rt core ravel
+raxum_json json/lib.rt core raxum ravel ravel_json
+raxum_rokio transport/lib.rt core rokio raxum
+app examples/ws-router/main.rt core os rokio raxum raxum_rokio ravel raxum_json

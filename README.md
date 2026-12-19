@@ -209,7 +209,8 @@ applying response maps. Validation returns `-28` for too many layers and
 `JoinSet`. When all slots are busy, the accept loop waits for a completion.
 HTTP/1.1 connections serve up to 100 requests in order. The adapter retains
 pipelined bytes across requests, including bytes after a chunked body.
-A Connection header containing close or upgrade, CONNECT, HTTP/1.0,
+A successful upgrade transfers the stream to the callback. A rejected
+WebSocket upgrade can reuse the connection. Connection close, CONNECT, HTTP/1.0,
 a framing error or a timeout ends reuse. Idle waits between requests
 last at most ten seconds. The receive, handler and write phases each
 have a separate ten-second timeout.
@@ -469,8 +470,7 @@ to preserve both values. Header arrays and `AppendHeaders` can also be
 standalone responses with an empty body. The framing headers
 Content-Length, Transfer-Encoding and Connection stay under builder control.
 
-The wire representation has no Axum response extensions. To keep conversion
-failures visible, an ordinary status tuple preserves all 500 responses,
+To keep conversion failures visible, an ordinary status tuple preserves all 500 responses,
 including deliberate ones. Use `(ForceStatusCode(202), body)` to override
 that behavior. Selecting 204 or 304 suppresses the body and Content-Length.
 Invalid headers and capacity failures produce a bounded 500 response.
@@ -645,6 +645,28 @@ response serialization returns 500.
 
 ### WebSockets
 
+Build [the routed example](examples/ws-router/main.rt) with
+`manifest=crates-ws-router`. On the same listener, GET `/health` returns
+`ok`, `/` upgrades to an echo socket and `/rooms/{name}` requires the
+example header `x-pass` and greets the peer with the decoded name.
+The header check only demonstrates extractor rejection.
+
+Import `raxum_rokio::ws::UpgradeExt` and take `extract::WebSocketUpgrade`
+in a handler. Return `ws.on_upgrade(echo)` for an async function taking
+`WebSocket<TcpStream>`, or `ws.on_upgrade_with(context, greet)` to pass
+owned state as a second argument. Use the listener's exact `Io` type,
+including wrappers. Custom listener streams must implement `core::any::Any`.
+
+The pending callback occupies one response extension slot. The server
+checks the original offer and final handshake, flushes the 101 response,
+then passes the socket and any buffered frame bytes to the callback.
+Replacing the response or failing the flush cancels the handoff. A bare
+101 or a mismatched stream type yields 500. The detached callback frees
+the HTTP job slot but retains any connection permit. Graceful shutdown
+does not wait for detached callbacks. Apply session timeouts in user code.
+
+#### Direct upgrade
+
 Build [the loopback echo server](examples/ws/main.rt) with
 `manifest=crates-ws`. Connect to the printed port with a WebSocket client.
 It accepts one connection at a time with a ten-second session timeout.
@@ -803,6 +825,16 @@ Canceling the reply drops its source and socket. An idle source may not
 detect a disconnected client until the next write. Use an outer timeout
 to bound the wait. Streaming responses currently bypass buffered router
 handlers and their middleware.
+
+### Response extensions
+
+Return `(Extension(value), body)` to pass typed metadata to response
+middleware. Read it with `response.extensions().get::<T>()` or remove it
+with `response.extensions_mut().remove::<T>()`. The same limits apply as
+for request extensions. Later tuple entries replace earlier entries of
+the same type. Metadata stays local and never becomes a header on its own.
+Use response builders or `IntoResponse` in place of struct literals now
+that `Response` owns a private extension map.
 
 ### Request extensions and peer addresses
 

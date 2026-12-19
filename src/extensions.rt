@@ -142,3 +142,17 @@ impl<'a, T: Any + Copy> FromRequestParts<'a> for ConnectInfo<T> {
 /// Convert a listener's owned peer address once per connection.
 pub trait Connected<A> { fn connect_info(addr: A) -> Self; }
 impl<A> Connected<A> for A { fn connect_info(addr: A) -> A { addr } }
+
+impl<T: Any + Drop> crate::response::IntoResponseParts for Extension<T> {
+    fn into_response_parts(self, mut response: crate::Response) -> crate::Response {
+        match response.extensions_mut().insert(self.0) {
+            Ok(_) => response, Err(_) => crate::Response::error(Status::Internal),
+        }
+    }
+}
+
+impl<T: Any + Drop> crate::response::IntoResponse for Extension<T> {
+    fn into_response(self) -> crate::Response {
+        crate::response::IntoResponseParts::into_response_parts(self, crate::response::IntoResponse::into_response(()))
+    }
+}

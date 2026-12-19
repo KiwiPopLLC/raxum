@@ -1,0 +1,126 @@
+//! Exercise connection handoff through a custom listener and middleware.
+use core::Option::{Some, None};
+use raxum::{Extension, Request, Router, Response};
+use raxum::extract::{State, WebSocketUpgrade};
+use raxum::response::IntoResponse;
+use raxum_rokio::Listener;
+use raxum_rokio::ws::{UpgradeExt, WebSocket, Message, Payload};
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+use rokio::net::{TcpListener, TcpStream, SocketAddr};
+use rokio::sync::oneshot;
+
+#[derive(Drop)]
+struct TestIo { tcp: TcpStream, fail: bool }
+impl AsyncRead for TestIo {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { self.tcp.poll_read(cx, buf) }
+}
+impl AsyncWrite for TestIo {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N], at: usize, len: usize)
+        -> Poll<Result<usize, isize>> { self.tcp.poll_write(cx, buf, at, len) }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.fail { Poll::Ready(Err(-5)) } else { self.tcp.poll_flush(cx) }
+    }
+}
+
+#[derive(Drop)]
+struct TestListener { inner: TcpListener, fail: bool }
+impl Listener for TestListener {
+    type Io = TestIo;
+    type Addr = SocketAddr;
+    fn local_addr(&self) -> Result<SocketAddr, isize> { self.inner.local_addr() }
+    async fn accept(&self) -> Result<(TestIo, SocketAddr), isize> {
+        let (tcp, addr) = match Listener::accept(&self.inner).await { Ok(v) => v, Err(e) => return Err(e) };
+        Ok((TestIo { tcp, fail: self.fail }, addr))
+    }
+}
+
+async fn hello(mut socket: WebSocket<TestIo>) {
+    if let Ok(p) = Payload::new(b"hi", 2) { socket.send(Message::Text(p)).await; }
+}
+
+async fn wrong(_: WebSocket<TcpStream>) {}
+
+fn fill<const N: usize>(req: &mut Request, data: &[u8; N]) { req.push(data, N); }
+
+async fn handler(state: State<u8>, ws: WebSocketUpgrade) -> Response {
+    if state.0 == 2 { return ws.on_upgrade(wrong); }
+    if state.0 == 3 { return ws.response(); }
+    if state.0 == 9 {
+        let mut other = Request::new();
+        let bytes = b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        fill(&mut other, bytes);
+        return match other.extract_parts::<WebSocketUpgrade>() {
+            Ok(foreign) => foreign.on_upgrade(hello), Err(_) => 400u16.into_response(),
+        };
+    }
+    (Extension(state.0), ws.on_upgrade(hello)).into_response()
+}
+
+raxum::handlers! { dispatch(u8) { 1 => handler(state, socket) } }
+
+fn edit(mut response: Response) -> Response {
+    let mode = match response.extensions_mut().remove::<u8>() { Some(n) => n, None => return response };
+    match mode {
+        4 => Response::builder().status(403).body(b"", 0),
+        5 => ([(b"Upgrade", b"other")], response).into_response(),
+        6 => ([(b"Sec-WebSocket-Protocol", b"other")], response).into_response(),
+        7 => { response.extensions_mut().clear(); response },
+        8 => (403u16, response).into_response(),
+        _ => response,
+    }
+}
+
+async fn peer(addr: SocketAddr, mode: u8, stop: oneshot::Sender<'_, ()>) -> u8 {
+    let mut stream = match TcpStream::connect(addr).await { Ok(t) => t, _ => return 210 };
+    let req = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if !super::write(&mut stream, req).await { return 211; }
+    let mut data = [0u8; 512];
+    let mut n = match stream.read(&mut data).await { Ok(n) => n, Err(_) => return 212 };
+    let mut byte = [0u8; 1];
+    while n < 512 {
+        match stream.read(&mut byte).await {
+            Ok(0) => break,
+            Ok(1) => { data[n] = byte[0]; n += 1; },
+            _ => return 213,
+        }
+    }
+    let _ = stop.send(());
+    if n < 12 { return 214; }
+    let status = (data[9] - 48) as u16 * 100 + (data[10] - 48) as u16 * 10 + (data[11] - 48) as u16;
+    if mode < 2 {
+        if status != 101 { return 215; }
+        if mode == 1 {
+            // The writer accepted the bytes but failed to flush. No callback frame.
+            if n != 129 { return 216; }
+        } else if n != 133 || data[129] != 129 || data[130] != 2 || data[131] != 104 || data[132] != 105 {
+            return 217;
+        }
+    } else if mode == 4 || mode == 8 {
+        if status != 403 { return 218; }
+    } else if status != 500 { return 219; }
+    0
+}
+
+async fn case(mode: u8) -> u8 {
+    let inner = match TcpListener::bind_loopback(0) { Ok(s) => s, _ => return 220 };
+    let listener = TestListener { inner, fail: mode == 1 };
+    let addr = match listener.local_addr() { Ok(a) => a, _ => return 221 };
+    let service = Router::new().route(b"/", raxum::routing::get(1))
+        .with_state(mode).handler(dispatch).layer(raxum::middleware::map_response(edit))
+        .layer(raxum::from_fn!(super::around::forward));
+    let mut storage = oneshot::Storage::new();
+    let (tx, rx) = match oneshot::channel(&mut storage) { Ok(v) => v, _ => return 222 };
+    let server = raxum_rokio::serve_with_graceful_shutdown(&listener, service, super::stop(rx));
+    match rokio::join!(server, peer(addr, mode, tx)) { (Ok(()), n) => n, _ => 223 }
+}
+
+pub async fn run() -> u8 {
+    let mut i = 0u8;
+    while i < 10 {
+        let n = case(i).await;
+        if n != 0 { return n; }
+        i += 1;
+    }
+    0
+}

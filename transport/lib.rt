@@ -6,7 +6,7 @@ use rokio::net::{UnixListener, UnixStream};
 
 /// Accept one owned connection. Listeners are borrowed for the serve loop.
 pub trait Listener {
-    type Io: AsyncRead + AsyncWrite + Drop + 'static;
+    type Io: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static;
     type Addr: Drop;
     fn accept(&self) -> impl Future<Output = Result<(Self::Io, Self::Addr), isize>> + Drop;
     fn local_addr(&self) -> Result<Self::Addr, isize>;
@@ -100,7 +100,7 @@ async fn read_next<I: AsyncRead + AsyncWrite>(stream: &mut I, input: &mut Pendin
     }
 }
 
-async fn connection<S, F, C: RequestInfo + Drop + 'static, I: AsyncRead + AsyncWrite + Drop + 'static>(
+async fn connection<S, F, C: RequestInfo + Drop + 'static, I: core::any::Any + AsyncRead + AsyncWrite + Drop + 'static>(
     mut stream: I, service: Service<S, F>, info: C, stop: mpsc::Sender<'static, u8, 1>)
     where S: core::any::Any + Copy + Drop, F: Future<Output = Response> + Drop + 'static {
     let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
@@ -130,9 +130,14 @@ async fn connection<S, F, C: RequestInfo + Drop + 'static, I: AsyncRead + AsyncW
                 }
                 legacy = request.is_http_10();
                 let method = request.method();
+                let offer = ws::offer(&request);
                 let persistent = request.keep_alive() && count < 100;
                 match timeout(10000, service.call(request)).await {
                     Ok(mut response) => {
+                        if ws::switching(&response) {
+                            timeout(10000, ws::switch(stream, input, offer, response)).await;
+                            return;
+                        }
                         again = persistent && !stop.is_closed() && response.enable_keep_alive(method);
                         response
                     }

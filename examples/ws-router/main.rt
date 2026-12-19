@@ -1,0 +1,86 @@
+//! One listener serves HTTP, echo upgrades and rooms with a typed path.
+use raxum::{Router, Request, Response, Extension};
+use raxum::routing::get;
+use raxum::extract::{State, WebSocketUpgrade, FromRequestParts};
+use raxum::response::IntoResponse;
+use raxum_json::Path;
+use raxum_rokio::ws::{UpgradeExt, WebSocket, Message, Payload};
+use rokio::net::{TcpListener, TcpStream};
+use core::Option::Some;
+
+async fn echo(mut socket: WebSocket<TcpStream>) {
+    while let Some(Ok(message)) = socket.recv().await {
+        match message {
+            Message::Text(p) => if let Err(_) = socket.send(Message::Text(p)).await { return; },
+            Message::Binary(p) => if let Err(_) = socket.send(Message::Binary(p)).await { return; },
+            Message::Ping(_) | Message::Pong(_) => {},
+            Message::Close(_) => return,
+        }
+    }
+}
+
+async fn root(ws: WebSocketUpgrade) -> Response {
+    ws.protocol(b"chat").protocol(b"other").on_upgrade(echo)
+}
+
+#[derive(Drop)]
+struct Allowed {}
+impl<'a> FromRequestParts<'a> for Allowed {
+    type Rejection = u16;
+    fn from_request_parts(req: &'a Request) -> Result<Self, u16> {
+        match req.header(b"x-pass") { Ok(_) => Ok(Allowed {}), _ => Err(401) }
+    }
+}
+
+#[derive(Copy, Drop)]
+struct Config { limit: usize }
+
+async fn greet(mut socket: WebSocket<TcpStream>, name: ravel::Text) {
+    let payload = match Payload::new(name.bytes(), name.len()) { Ok(p) => p, _ => return };
+    if let Err(_) = socket.send(Message::Text(payload)).await { return; }
+    echo(socket).await;
+}
+
+async fn room(pass: Allowed, config: State<Config>, name: Path<ravel::Text>, ws: WebSocketUpgrade) -> Response {
+    let response = ws.max_message_size(config.0.limit).protocol(b"chat").on_upgrade_with(name.0, greet);
+    (Extension(1u32), response).into_response()
+}
+
+async fn health() -> [u8; 2] { *b"ok" }
+
+fn decorate(response: Response) -> Response {
+    if let Some(_) = response.extensions().get::<u32>() {
+        return ([(b"x-room", b"yes")], response).into_response();
+    }
+    response
+}
+
+raxum::handlers! {
+    dispatch(Config) {
+        1 => root(ws),
+        2 => room(pass, state, path, ws),
+        3 => health(),
+    }
+}
+
+async fn serve(listener: TcpListener) -> u8 {
+    let router = Router::new().route(b"/", get(1)).route(b"/rooms/{name}", get(2)).route(b"/health", get(3));
+    let service = router.with_state(Config { limit: 64 }).handler(dispatch)
+        .layer(raxum::middleware::map_response(decorate));
+    match raxum_rokio::serve(&listener, service).await { Ok(()) => 0, Err(_) => 4 }
+}
+
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 1 };
+    match listener.local_addr() {
+        Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    match rokio::block_on(serve(listener)) { Ok(n) => n, _ => 5 }
+}

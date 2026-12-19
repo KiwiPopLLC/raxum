@@ -152,3 +152,51 @@ impl WebSocketUpgrade {
 
 mod frame;
 pub use frame::{Decoder, Error, Message, Payload, Wire};
+
+impl WebSocketUpgrade {
+    /// A routed response must use this request's nonce and offered protocols.
+    pub fn same_offer(&self, other: &Self) -> bool {
+        if self.offered.len != other.offered.len { return false; }
+        let mut i = 0usize;
+        while i < 24 {
+            if self.key[i] != other.key[i] { return false; }
+            i += 1;
+        }
+        i = 0;
+        while i < self.offered.len {
+            if self.offered.bytes[i] != other.offered.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    /// Middleware may append application headers, but must leave the
+    /// handshake intact and cannot attach an HTTP body or negotiate extensions.
+    pub fn accepts_response(&self, response: &Response) -> bool {
+        let expected = self.response();
+        if response.len < expected.len || response.len > 2048 { return false; }
+        let b = &response.bytes;
+        let mut i = 0usize;
+        while i < expected.len - 2 {
+            if b[i] != expected.bytes[i] { return false; }
+            i += 1;
+        }
+        while i < response.len - 2 {
+            let start = i;
+            while i < response.len && token(b[i]) { i += 1; }
+            if i == start || i >= response.len || b[i] != b':' { return false; }
+            if same(b, start, i, b"connection") || same(b, start, i, b"upgrade")
+                || same(b, start, i, b"sec-websocket-accept") || same(b, start, i, b"sec-websocket-protocol")
+                || same(b, start, i, b"sec-websocket-extensions") || same(b, start, i, b"transfer-encoding")
+                || same(b, start, i, b"content-length") { return false; }
+            i += 1;
+            while i < response.len && b[i] != 13 {
+                if (b[i] < 32 && b[i] != 9) || b[i] == 127 { return false; }
+                i += 1;
+            }
+            if i + 1 >= response.len || b[i + 1] != 10 { return false; }
+            i += 2;
+        }
+        i + 2 == response.len && b[i] == 13 && b[i + 1] == 10
+    }
+}

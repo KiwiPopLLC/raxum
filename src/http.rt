@@ -48,6 +48,7 @@ pub struct Request {
     values: Extensions,
     pub(crate) route: crate::routing::RouteInfo,
     persistent: bool,
+    websocket: bool,
     send_continue: bool,
     chunked: bool,
     chunk: Chunk,
@@ -96,7 +97,7 @@ impl Request {
     pub fn new() -> Request {
         Request {
             values: Extensions::new(), route: crate::routing::RouteInfo::empty(),
-            persistent: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
+            persistent: false, websocket: false, send_continue: false, chunked: false, extensions: 0, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, body_limit: 4096, method: Method::OTHER, complete: false, failed: false,
         }
@@ -121,6 +122,9 @@ impl Request {
     pub fn is_http_10(&self) -> bool {
         self.is_complete() && self.matches(self.uri_end, b" HTTP/1.0\r\n")
     }
+
+    /// Fast hint only. The WebSocket extractor validates the whole handshake.
+    pub fn requests_websocket(&self) -> bool { self.is_complete() && self.websocket }
 
     pub fn keep_alive(&self) -> bool { self.is_complete() && self.persistent }
 
@@ -226,6 +230,8 @@ impl Request {
         i += 11;
         self.headers = i;
         let mut length = false;
+        let mut upgrade = false;
+        let mut websocket = false;
         let mut host = false;
         let mut content_type = false;
         while i < self.head - 2 {
@@ -260,13 +266,14 @@ impl Request {
                     while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
                     let start = j;
                     while j < h.end && token(self.bytes[j]) { j += 1; }
-                    if same(&self.bytes, start, j, b"close") || same(&self.bytes, start, j, b"upgrade") {
-                        self.persistent = false;
-                    }
+                    if same(&self.bytes, start, j, b"close") { self.persistent = false; }
+                    if same(&self.bytes, start, j, b"upgrade") { upgrade = true; }
                     while j < h.end && (self.bytes[j] == 32 || self.bytes[j] == 9) { j += 1; }
                     if j < h.end && self.bytes[j] != 44 { return Err(Status::BadRequest); }
                     j += 1;
                 }
+            } else if same(&self.bytes, i, h.colon, b"Upgrade") {
+                websocket = same(&self.bytes, h.start, h.end, b"websocket");
             } else if same(&self.bytes, i, h.colon, b"Expect") {
                 self.send_continue = self.matches(self.uri_end, b" HTTP/1.1\r\n")
                     && same(&self.bytes, h.start, h.end, b"100-continue");
@@ -277,6 +284,10 @@ impl Request {
             i = h.next;
         }
         if i != self.head - 2 { return Err(Status::BadRequest); }
+        // A declined WebSocket handshake is an ordinary HTTP response.
+        // Only the serving transport can commit an accepted upgrade.
+        self.websocket = upgrade && websocket;
+        if upgrade && !websocket { self.persistent = false; }
         Ok(())
     }
 

@@ -66,6 +66,15 @@ using a loopback echo handler with the same limits. Both servers handled
 close. Both rejected five invalid upgrades and twelve invalid messages.
 See the [wire tests](tests/ws.rt) and [Rokio cancellation tests](integration/ws.rt).
 
+The [routed example](examples/ws-router/main.rt) also passed the frame
+and rejection cases. With Axum and Raxum serving HTTP and WebSockets
+together, both passed 96 mixed exchanges, five rejected upgrades followed
+by HTTP reuse, 24 concurrent callbacks with a health check and a 64-byte
+room message limit. [Handoff tests](integration/routed_ws.rt) cover
+middleware replacement, altered headers, mismatched sockets and failed
+flushes. Both implementations preserve the final typed extension when
+a response tuple repeats the same type across a header entry.
+
 ## Path extraction
 
 The [path extractor](https://github.com/tokio-rs/axum/tree/b04b2988591c79793d964ebdac2b50e88eccc648/axum/src/extract/path)
@@ -94,9 +103,9 @@ include optional capture extraction and custom rejection handling.
   built-in TLS are unavailable. The buffered request path still has a
   4096-byte ceiling even with the extractor limit disabled. Use the
   streaming API for larger transfers.
-* WebSockets use a dedicated HTTP/1.1 stream. The caller awaits the
-  upgrade directly. Router callbacks, extensions, split sinks and write
-  buffer tuning are unavailable. Protocol offers fit 128 bytes. Frames
+* HTTP/1.1 WebSocket callbacks take a function and optional owned context.
+  There is no failure callback, compression, split sink or write buffer
+  tuning. Pending callbacks consume one of eight response extension slots. Protocol offers fit 128 bytes. Frames
   and messages fit 4096 bytes. Close uses a raw validated payload.
   The handshake requires a canonical 16-byte nonce in base64 and rejects
   duplicate keys, versions and upgrade headers. Axum accepts arbitrary
