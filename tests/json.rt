@@ -34,6 +34,7 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let code = commands(); if code != 0 { return code; }
     let rc = paths(); if rc != 0 { return rc; }
     if !untagged(b"7", 200) || !untagged(b"{\"id\":7}", 200) { return 79; }
     if !untagged(b"false", 422) || !untagged(b"[", 400) { return 80; }
@@ -281,4 +282,49 @@ fn paths() -> u8 {
     match i { Ok(v) => if !text(&v, b"%ZZ") { return 112; }, _ => return 113 }
     let j: Result<bool, Status> = capture(b"/c/{id}", b"GET /c/on HTTP/1.1\r\n\r\n");
     match j { Err(Status::BadRequest) => 0, _ => 114 }
+}
+
+ravel::record! {
+    #[ravel(deny_unknown_fields)]
+    struct StrictUser {
+        #[ravel(alias = "uid")]
+        id: u8,
+        #[ravel(default = false)]
+        active: bool,
+    }
+}
+ravel::record! {
+    #[ravel(tag = "op")]
+    enum Operation { Create(StrictUser), Delete { id: u8 } }
+}
+ravel::record! {
+    #[ravel(tag = "type")]
+    enum Command { Nested(Operation), Bad(u32) }
+}
+
+fn command<const N: usize, const M: usize>(body: &[u8; N], expected: &[u8; M], status: u16) -> bool {
+    let mut doc = Document::<24, 128>::new();
+    let response = Json::<Command>::from_bytes(body, N, &mut doc).into_response();
+    if response.len < 12 || response.len < M { return false; }
+    let code = (response.bytes[9] as u16 - 48) * 100
+        + (response.bytes[10] as u16 - 48) * 10 + response.bytes[11] as u16 - 48;
+    if code != status { return false; }
+    let mut i = 0usize;
+    while i < M {
+        if response.bytes[response.len - M + i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn commands() -> u8 {
+    if !command(b"{\"op\":\"Create\",\"type\":\"Nested\",\"uid\":1}",
+        b"{\"type\":\"Nested\",\"op\":\"Create\",\"id\":1,\"active\":false}", 200) { return 130; }
+    if !command(b"{\"op\":\"Delete\",\"type\":\"Nested\",\"id\":2}",
+        b"{\"type\":\"Nested\",\"op\":\"Delete\",\"id\":2}", 200) { return 131; }
+    if !command(b"{\"op\":\"Create\",\"type\":\"Nested\",\"id\":1,\"extra\":2}", b"", 422) { return 132; }
+    if !command(b"{", b"", 400) { return 133; }
+    let failure = Json(Command::Bad(7)).into_response();
+    if failure.bytes[9] != 53 || failure.bytes[10] != 48 || failure.bytes[11] != 48 { return 134; }
+    0
 }

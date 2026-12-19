@@ -364,3 +364,8 @@ Typed extraction rejects invalid UTF-8 and invalid values with 400.
 A scalar or tuple with the wrong capture count yields 500. The adapter
 uses up to 128 decoded bytes per capture and a 4096-byte document.
 See [path tests](tests/json.rt).
+
+The [nested JSON command tests](tests/json.rt) exercise two internal
+tags in one object. Syntax errors return 400, an unexpected field in a
+strict payload returns 422 and an unsupported scalar payload during
+response serialization returns 500.
