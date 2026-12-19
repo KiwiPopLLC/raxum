@@ -189,3 +189,68 @@ impl Request {
         Ok(Raw { req: self, start: self.head, end: self.head + self.body_len })
     }
 }
+
+/// The request has already been framed, so extractors can run synchronously.
+pub trait FromRequest<'a> {
+    type Rejection;
+    fn from_request(req: &'a Request) -> Result<Self, Self::Rejection>;
+}
+
+pub trait OptionalFromRequest<'a> {
+    type Rejection;
+    fn from_request(req: &'a Request) -> Result<core::Option<Self>, Self::Rejection>;
+}
+
+impl<'a, T: OptionalFromRequest<'a>> FromRequest<'a> for core::Option<T> {
+    type Rejection = T::Rejection;
+    fn from_request(req: &'a Request) -> Result<Self, Self::Rejection> {
+        <T as OptionalFromRequest<'a>>::from_request(req)
+    }
+}
+
+impl Request {
+    pub fn extract<'a, T: FromRequest<'a>>(&'a self) -> Result<T, T::Rejection> {
+        T::from_request(self)
+    }
+}
+
+pub trait FromRequestParts<'a> {
+    type Rejection;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Self::Rejection>;
+}
+
+impl Request {
+    pub fn extract_parts<'a, T: FromRequestParts<'a>>(&'a self) -> Result<T, T::Rejection> {
+        T::from_request_parts(self)
+    }
+}
+
+#[derive(Drop)]
+pub struct RawQuery<'a>(pub core::Option<Raw<'a>>);
+
+#[derive(Drop)]
+pub struct OriginalUri<'a>(pub Raw<'a>);
+
+#[derive(Drop)]
+pub struct RawForm<'a>(pub Raw<'a>);
+
+impl<'a> FromRequestParts<'a> for RawQuery<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.raw_query() { Ok(value) => Ok(RawQuery(value)), Err(e) => Err(e) }
+    }
+}
+
+impl<'a> FromRequestParts<'a> for OriginalUri<'a> {
+    type Rejection = Status;
+    fn from_request_parts(req: &'a Request) -> Result<Self, Status> {
+        match req.original_uri() { Ok(value) => Ok(OriginalUri(value)), Err(e) => Err(e) }
+    }
+}
+
+impl<'a> FromRequest<'a> for RawForm<'a> {
+    type Rejection = Status;
+    fn from_request(req: &'a Request) -> Result<Self, Status> {
+        match req.raw_form() { Ok(value) => Ok(RawForm(value)), Err(e) => Err(e) }
+    }
+}

@@ -1,3 +1,4 @@
+use raxum::extract::{RawQuery, RawForm, OriginalUri};
 use raxum::response::{IntoResponse, Html};
 use raxum::{Request, Status, Router, Response};
 use raxum::routing::{get, post, any, on, MethodFilter, RouteError};
@@ -26,6 +27,22 @@ fn main() -> u8 {
     let form = request(b"HEAD /a?q=a+b%2B HTTP/1.1\r\n\r\n");
     match form.form(b"q") { Ok(p) => if !p.is(b"a b+") { return 218; }, _ => return 219 }
     match form.original_uri() { Ok(u) => if !u.is(b"/a?q=a+b%2B") { return 220; }, _ => return 221 }
+    match form.extract_parts::<OriginalUri<'_>>() {
+        Ok(OriginalUri(u)) => if !u.is(b"/a?q=a+b%2B") { return 171; }, _ => return 172,
+    }
+    match form.extract_parts::<RawQuery<'_>>() {
+        Ok(RawQuery(core::Option::Some(q))) => if !q.is(b"q=a+b%2B") { return 173; }, _ => return 174,
+    }
+    match form.extract::<RawForm<'_>>() {
+        Ok(RawForm(q)) => if !q.is(b"q=a+b%2B") { return 175; }, _ => return 176,
+    }
+    let posted = request(b"POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b");
+    match posted.extract::<RawForm<'_>>() {
+        Ok(RawForm(q)) => if !q.is(b"a=b") { return 177; }, _ => return 178,
+    }
+    match posted.extract_parts::<RawQuery<'_>>() {
+        Ok(RawQuery(core::Option::None)) => {}, _ => return 179,
+    }
     match form.raw_query() {
         Ok(core::Option::Some(q)) => if !q.is(b"q=a+b%2B") { return 222; }, _ => return 223,
     }

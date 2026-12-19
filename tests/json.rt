@@ -34,6 +34,8 @@ fn check<const N: usize>(wire: &[u8; N], expected: u16) -> bool {
 }
 
 fn main() -> u8 {
+    let rc = extractors();
+    if rc != 0 { return rc; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 200) { return 1; }
     if !check(b"POST / HTTP/1.0\r\nContent-Type: Application/Vnd.Api+JSON ; charset=utf-8\r\nContent-Length: 8\r\n\r\n{\"id\":7}", 200) { return 2; }
     if !check(b"POST / HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}", 415) { return 3; }
@@ -53,4 +55,38 @@ fn main() -> u8 {
         Err(JsonRejection::Capacity(_)) => {}, _ => return 11,
     }
     0
+}
+
+fn optional<const N: usize>(wire: &[u8; N]) -> u16 {
+    let mut request = Request::new();
+    match request.push(wire, N) { Ok(true) => {}, _ => return 500 }
+    match request.extract::<core::Option<Json<Input>>>() {
+        Ok(core::Option::None) => 204,
+        Ok(core::Option::Some(mut body)) => {
+            if body.id != 7 { return 501; }
+            body.id += 1;
+            if body.0.id != 8 { return 502; }
+            match request.extract::<Json<Input>>() {
+                Ok(Json(v)) => if v.id == 7 { 200 } else { 503 }, _ => 504,
+            }
+        }
+        Err(e) => match e.status() {
+            Status::UnsupportedMediaType => 415, Status::UnprocessableEntity => 422,
+            Status::BadRequest => 400, _ => 505,
+        }
+    }
+}
+
+fn extractors() -> u8 {
+    if optional(b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\n{") != 204 { return 20; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}") != 415 { return 21; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: application/json\r\n\r\n") != 400 { return 22; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n[7]") != 200 { return 23; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") != 422 { return 24; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n[7]x") != 400 { return 25; }
+    if optional(b"POST / HTTP/1.1\r\nContent-Type: application/vnd.api+json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n2\r\n7]\r\n0\r\n\r\n") != 200 { return 26; }
+    let req = Request::new();
+    match req.extract::<core::Option<Json<Input>>>() {
+        Err(JsonRejection::BytesRejection(Status::BadRequest)) => 0, _ => 27,
+    }
 }

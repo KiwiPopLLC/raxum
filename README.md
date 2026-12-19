@@ -231,3 +231,18 @@ The executable prints its chosen loopback port and serves until stopped.
 `Request::original_uri`, `raw_query` and `raw_form` borrow undecoded request bytes. `raw_query` distinguishes absence from a trailing `?`. Forms read the query for GET and HEAD, following [Axum b04b298](https://github.com/tokio-rs/axum/blob/b04b298/axum/src/extract/raw_form.rs). Published Axum 0.8.9 applies this rule only to GET. Other methods require a URL-encoded form body.
 
 `MatchedPath::as_str` returns the matched template as a bounded `Param`, including capture names. A fallback without a template returns `Status::NotFound`.
+
+### Request extractors
+
+`Request::extract_parts` accepts implementations of `extract::FromRequestParts`,
+including `RawQuery<'_>` and `OriginalUri<'_>`. Use `Request::extract` with
+`extract::FromRequest` for `RawForm<'_>` or the optional JSON adapter.
+Raw values borrow the buffered request. Extraction runs synchronously,
+can be repeated, and has no application state argument.
+
+`request.extract::<core::Option<Json<Input>>>()` uses
+`OptionalFromRequest`. A complete request without a Content-Type header
+returns `Ok(None)` even with a body. A present, non-JSON media type
+returns 415. JSON syntax errors return 400 and schema errors return 422.
+`Json<T>` supports immutable and mutable dereferencing. See the
+[JSON fixtures](tests/json.rt) and [raw extractors](tests/main.rt).
