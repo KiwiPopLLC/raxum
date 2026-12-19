@@ -23,7 +23,12 @@ impl Method {
 }
 
 #[derive(Drop)]
+enum Chunk { Size(usize, usize), SizeLf(usize), Data(usize), DataCr, DataLf, EndCr, EndLf }
+
+#[derive(Drop)]
 pub struct Request {
+    chunked: bool,
+    chunk: Chunk,
     pub(crate) bytes: [u8; 8192],
     used: usize,
     pub(crate) start: usize,
@@ -64,6 +69,7 @@ struct Header { colon: usize, start: usize, end: usize, next: usize }
 impl Request {
     pub fn new() -> Request {
         Request {
+            chunked: false, chunk: Chunk::Size(0, 0),
             bytes: [0u8; 8192], used: 0, start: 0, end: 0, uri_end: 0, headers: 0, head: 0,
             body_len: 0, method: Method::OTHER, complete: false, failed: false,
         }
@@ -74,6 +80,14 @@ impl Request {
         if self.failed || n > N { self.failed = true; return Err(Status::BadRequest); }
         let mut i = 0usize;
         while i < n && !self.complete {
+            if self.chunked {
+                if let Err(status) = self.consume_chunk(chunk[i]) {
+                    self.failed = true;
+                    return Err(status);
+                }
+                i += 1;
+                continue;
+            }
             if self.head == 0 && self.used == 4096 {
                 self.failed = true;
                 return Err(Status::TooLarge);
@@ -88,7 +102,7 @@ impl Request {
                     return Err(status);
                 }
             }
-            self.complete = self.head != 0 && k == self.head + self.body_len;
+            self.complete = !self.chunked && self.head != 0 && k == self.head + self.body_len;
             i += 1;
         }
         Ok(self.complete)
@@ -160,7 +174,7 @@ impl Request {
         while i < self.head - 2 {
             let h = match self.header_at(i) { Ok(h) => h, Err(e) => return Err(e) };
             if same(&self.bytes, i, h.colon, b"Content-Length") {
-                if length || h.start == h.end { return Err(Status::BadRequest); }
+                if length || self.chunked || h.start == h.end { return Err(Status::BadRequest); }
                 length = true;
                 let mut j = h.start;
                 while j < h.end {
@@ -174,7 +188,11 @@ impl Request {
                 if content_type { return Err(Status::BadRequest); }
                 content_type = true;
             } else if same(&self.bytes, i, h.colon, b"Transfer-Encoding") {
-                return Err(Status::BadRequest);
+                if length || self.chunked || !self.matches(self.uri_end, b" HTTP/1.1\r\n")
+                    || !same(&self.bytes, h.start, h.end, b"chunked") {
+                    return Err(Status::BadRequest);
+                }
+                self.chunked = true;
             } else if same(&self.bytes, i, h.colon, b"Expect") {
                 return Err(Status::ExpectationFailed);
             } else if same(&self.bytes, i, h.colon, b"Host") {
@@ -208,5 +226,57 @@ impl Request {
         let mut i = 0usize;
         while i < self.body_len { out[i] = self.bytes[self.head + i]; i += 1; }
         Ok(self.body_len)
+    }
+}
+
+impl Request {
+    // Retain only payload bytes. Size lines have at most 16 hex digits.
+    fn consume_chunk(&mut self, b: u8) -> Result<(), Status> {
+        self.chunk = match self.chunk {
+            Chunk::Size(n, digits) => {
+                if b == 13 && digits != 0 {
+                    Chunk::SizeLf(n)
+                } else {
+                    if digits == 16 { return Err(Status::BadRequest); }
+                    let c = lower(b);
+                    let digit = if c >= 48 && c <= 57 { c - 48 }
+                        else if c >= 97 && c <= 102 { c - 87 }
+                        else { return Err(Status::BadRequest); };
+                    // n has already been bounded by the remaining body capacity.
+                    let size = n * 16 + digit as usize;
+                    if size > 4096 - self.body_len { return Err(Status::PayloadTooLarge); }
+                    Chunk::Size(size, digits + 1)
+                }
+            }
+            Chunk::SizeLf(n) => {
+                if b != 10 { return Err(Status::BadRequest); }
+                if n == 0 { Chunk::EndCr } else { Chunk::Data(n) }
+            }
+            Chunk::Data(n) => {
+                if self.used >= 8192 { return Err(Status::PayloadTooLarge); }
+                self.bytes[self.used] = b;
+                self.used += 1;
+                self.body_len += 1;
+                if n == 1 { Chunk::DataCr } else { Chunk::Data(n - 1) }
+            }
+            Chunk::DataCr => {
+                if b != 13 { return Err(Status::BadRequest); }
+                Chunk::DataLf
+            }
+            Chunk::DataLf => {
+                if b != 10 { return Err(Status::BadRequest); }
+                Chunk::Size(0, 0)
+            }
+            Chunk::EndCr => {
+                if b != 13 { return Err(Status::BadRequest); }
+                Chunk::EndLf
+            }
+            Chunk::EndLf => {
+                if b != 10 { return Err(Status::BadRequest); }
+                self.complete = true;
+                Chunk::EndLf
+            }
+        };
+        Ok(())
     }
 }

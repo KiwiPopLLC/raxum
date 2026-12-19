@@ -96,7 +96,7 @@ sequence, guard rejection, response mapping and typed state.
 
 ## Requests and responses
 
-`Request::push` consumes borrowed chunks until a complete head and declared
+`Request::push` consumes borrowed chunks until a complete head and framed
 body arrive. The request exposes `method()`, case-insensitive `header`, `query`,
 `form` and binary `body` access. A query or form lookup returns the first
 matching field. URL decoding treats a plus as a space for query strings and
@@ -153,8 +153,12 @@ Encoding or response overflow yields 500.
 
 Use trusted loopback input only. The HTTP/1.0 and HTTP/1.1 parser handles
 one origin-form request per connection. It permits missing Host for local
-fixtures and rejects duplicate Host, duplicate Content-Length, Expect and
-transfer codings. Head and body each have a 4,096-byte limit. Responses
+fixtures and rejects duplicate Host, duplicate Content-Length and Expect.
+HTTP/1.1 accepts a single chunked transfer coding without Content-Length.
+Chunks may span reads. Only decoded body bytes are stored. Size lines
+accept 1 to 16 hexadecimal digits followed by CRLF. Chunk extensions,
+trailers and additional transfer codings are rejected. The head and
+decoded body each have a 4,096-byte limit. Responses
 fit 2,048 bytes including headers. Keep-alive, streaming bodies, TLS, HTTP/2,
 WebSockets, async middleware and automatic handler argument extraction remain open.
 

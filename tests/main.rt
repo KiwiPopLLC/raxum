@@ -9,6 +9,8 @@ fn request<const N: usize>(data: &[u8; N]) -> Request {
 }
 
 fn main() -> u8 {
+    let rc = chunks();
+    if rc != 0 { return rc; }
     let ok: Result<Html<'_, 2>, Status> = Ok(Html { body: b"hi" });
     if ok.into_response().len != Response::html(b"hi", 2).len { return 214; }
     let err: Result<(), Status> = Err(Status::Internal);
@@ -107,4 +109,37 @@ fn main() -> u8 {
         _ => return 38,
     }
     0
+}
+
+fn invalid<const N: usize>(input: &[u8; N]) -> bool {
+    let mut r = Request::new();
+    match r.push(input, N) {
+        Err(Status::BadRequest) => {},
+        _ => return false,
+    }
+    match r.push(b"0\r\n\r\n", 5) { Err(Status::BadRequest) => true, _ => false }
+}
+
+fn chunks() -> u8 {
+    let mut req = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    let data = b"2\r\nxy\r\n1\r\nz\r\n0\r\n\r\n";
+    let mut i = 0usize;
+    while i < 18 {
+        match req.push(&[data[i]], 1) {
+            Ok(done) => if done != (i == 17) { return 181; },
+            _ => return 182,
+        }
+        i += 1;
+    }
+    let mut out = [0u8; 3];
+    match req.body(&mut out) { Ok(3) => {}, _ => return 183 }
+    if out[0] != 120 || out[1] != 121 || out[2] != 122 { return 184; }
+    if !invalid(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") { return 185; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") { return 186; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n") { return 187; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\n") { return 188; }
+    if !invalid(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n") { return 189; }
+    let mut large = request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n");
+    match large.push(&[65u8; 4096], 4096) { Ok(false) => {}, _ => return 190 }
+    match large.push(b"\r\n1", 3) { Err(Status::PayloadTooLarge) => 0, _ => 191 }
 }

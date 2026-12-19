@@ -78,6 +78,8 @@ async fn checks(port: u16) -> u8 {
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{\"active\":5,\"id\":42}", 422, b"422 Unprocessable Entity").await { return 33; }
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: application/problem+json\r\nContent-Length: 6\r\n\r\n{\"id\":", 400, b"Connection: close").await { return 34; }
     if !exchange(port, b"POST /json HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}", 415, b"Connection: close").await { return 35; }
+    if !exchange(port, b"POST /body HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nab\r\n3\r\n\0cd\r\n0\r\n\r\n", 201, b"\r\n\r\nab\0cd").await { return 46; }
+    if !exchange(port, b"POST /json HTTP/1.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n{\"active\":\r\nd\r\ntrue,\"id\":42}\r\n0\r\n\r\n", 200, b"{\"id\":42,\"active\":true}").await { return 47; }
     let end = b"wi HTTP/1.0\r\n\r\n";
     if let Err(_) = idle.write_all(end, 15).await { return 40; }
     let mut buf = [0u8; 256];
