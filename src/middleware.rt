@@ -1,4 +1,6 @@
-//! A typed async handler with synchronous request guards and response maps.
+//! Typed async handlers, around middleware, guards and response maps.
+mod next;
+pub use next::{Next, ResponseFuture};
 use crate::{Request, Response, Router, Status};
 use core::Copy;
 
@@ -6,17 +8,25 @@ fn pass(_: &Request) -> Result<(), Response> { Ok(()) }
 fn identity(response: Response) -> Response { response }
 
 #[derive(Copy, Drop)]
+enum LayerState { App, Static(*const u8, fn() -> core::any::TypeId) }
+
+#[derive(Copy, Drop)]
+enum Around { Sync, Async(fn(Request, Next) -> ResponseFuture) }
+
+#[derive(Copy, Drop)]
 pub struct Layer {
+    state: LayerState,
+    around: Around,
     routed: bool,
     before: fn(&Request) -> Result<(), Response>,
     after: fn(Response) -> Response,
 }
 
 pub fn from_fn(check: fn(&Request) -> Result<(), Response>) -> Layer {
-    Layer { routed: false, before: check, after: identity }
+    Layer { state: LayerState::App, around: Around::Sync, routed: false, before: check, after: identity }
 }
 pub fn map_response(map: fn(Response) -> Response) -> Layer {
-    Layer { routed: false, before: pass, after: map }
+    Layer { state: LayerState::App, around: Around::Sync, routed: false, before: pass, after: map }
 }
 
 #[derive(Copy, Drop)]
@@ -32,7 +42,7 @@ impl<S> WithState<S> {
     pub fn handler<F>(self, call: fn(Router, Request, S) -> F) -> Service<S, F> {
         Service {
             router: self.router, state: self.state, call,
-            layers: [Layer { routed: false, before: pass, after: identity }; 8], len: 0,
+            layers: [Layer { state: LayerState::App, around: Around::Sync, routed: false, before: pass, after: identity }; 8], len: 0,
         }
     }
 }
@@ -71,20 +81,8 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
                   layers: self.layers, len: self.len }
     }
 
-    // Last added is outermost. A rejected request bypasses all inner layers.
-    fn finish(&self, mut response: Response, start: usize, method: u8, matched: bool) -> Response {
-        let mut i = start;
-        while i < self.len {
-            if !self.layers[i].routed || matched {
-                let map = self.layers[i].after;
-                response = map(response);
-            }
-            i += 1;
-        }
-        response.for_method(method)
-    }
-
-    pub async fn call(&self, request: Request) -> Response {
+    // Last added is outermost. Synchronous chains need no allocations.
+    pub async fn call(&self, request: Request) -> Response where S: Any, F: 'static {
         if let Err(_) = self.validate() { return Response::error(Status::Internal); }
         let method = request.method();
         let mut i = self.len;
@@ -92,25 +90,72 @@ impl<S: Copy + Drop, F: Future<Output = Response> + Drop> Service<S, F> {
         let mut checked = false;
         while i > 0 {
             i -= 1;
-            if self.layers[i].routed {
-                if !checked {
-                    matched = self.router.matches_path(&request);
-                    checked = true;
-                }
-                if !matched { continue; }
+            let layer = self.layers[i];
+            if layer.routed && !checked {
+                matched = self.router.matches_path(&request);
+                checked = true;
             }
-            let check = self.layers[i].before;
-            if let Err(response) = check(&request) { return self.finish(response, i + 1, method, matched); }
+            if layer.routed && !matched { continue; }
+            if let Err(response) = (layer.before)(&request) {
+                return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
+            }
+            if let Around::Async(around) = layer.around {
+                if !checked { matched = self.router.matches_path(&request); }
+                let response = match Next::new(self, i, matched) {
+                    Ok(next) => around(request, next).await,
+                    Err(_) => Response::error(Status::Internal),
+                };
+                return finish(&self.layers, response, i + 1, self.len, matched).for_method(method);
+            }
         }
-        // A directly mounted service owns its selected path. Handler IDs
-        // and custom routing errors still go to the application's handler.
-        if let core::Option::Some(response) = self.router.direct_response(&request) {
-            return self.finish(response, 0, method, matched);
-        }
-        let handler = self.call;
-        let response = handler(self.router, request, self.state).await;
-        self.finish(response, 0, method, matched)
+        let response = match self.router.direct_response(&request) {
+            core::Option::Some(response) => response,
+            _ => (self.call)(self.router, request, self.state).await,
+        };
+        finish(&self.layers, response, 0, self.len, matched).for_method(method)
     }
+}
+
+// Only unwind the maps in this segment. Outer middleware may still replace
+// the response, so HEAD suppression belongs to the outermost call.
+fn finish(layers: &[Layer; 8], mut response: Response, start: usize, end: usize, matched: bool) -> Response {
+    let mut i = start;
+    while i < end {
+        if !layers[i].routed || matched { response = (layers[i].after)(response); }
+        i += 1;
+    }
+    response
+}
+
+pub fn from_fn_async(f: fn(Request, Next) -> ResponseFuture) -> Layer {
+    Layer { state: LayerState::App, around: Around::Async(f), routed: false, before: pass, after: identity }
+}
+
+#[macro_export]
+macro_rules! from_fn {
+    ($handler:path) => {{
+        fn wrap(req: $crate::Request, next: $crate::middleware::Next) -> $crate::middleware::ResponseFuture {
+            $crate::middleware::ResponseFuture::new($handler(req, next))
+        }
+        $crate::middleware::from_fn_async(wrap)
+    }};
+}
+
+/// A copyable layer may hold a static reference independent of app state.
+pub fn from_fn_with_state<S: Any>(state: &'static S, f: fn(Request, Next) -> ResponseFuture) -> Layer {
+    let mut layer = from_fn_async(f);
+    layer.state = LayerState::Static(&raw const *state as *const u8, core::any::TypeId::of::<S>);
+    layer
+}
+
+#[macro_export]
+macro_rules! from_fn_with_state {
+    ($state:expr, $handler:path) => {{
+        fn wrap(req: $crate::Request, next: $crate::middleware::Next) -> $crate::middleware::ResponseFuture {
+            $crate::middleware::ResponseFuture::new($handler(req, next))
+        }
+        $crate::middleware::from_fn_with_state($state, wrap)
+    }};
 }
 
 impl<S: Drop, F> Drop for Service<S, F> { fn drop(&mut self) {} }
@@ -187,14 +232,14 @@ impl<C: Any + Copy + Drop> RequestInfo for ConnectInfo<C> {
 }
 
 pub trait MakeService<A> {
-    type State: Copy + Drop + 'static;
+    type State: Any + Copy + Drop + 'static;
     type Output: Future<Output = Response> + Drop + 'static;
     type Info: RequestInfo + Drop + 'static;
     fn service(&self) -> &Service<Self::State, Self::Output>;
     fn connect_info(&self, addr: A) -> Self::Info;
 }
 
-impl<A: Drop, S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static>
+impl<A: Drop, S: Any + Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static>
     MakeService<A> for Service<S, F> {
     type State = S;
     type Output = F;
@@ -203,7 +248,7 @@ impl<A: Drop, S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 's
     fn connect_info(&self, _: A) {}
 }
 
-impl<A, S: Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
+impl<A, S: Any + Copy + Drop + 'static, F: Future<Output = Response> + Drop + 'static,
     C: Any + Copy + Drop + Connected<A>> MakeService<A> for IntoMakeServiceWithConnectInfo<S, F, C> {
     type State = S;
     type Output = F;

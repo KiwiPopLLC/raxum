@@ -1,5 +1,7 @@
 //! Incremental HTTP/1.x requests with fixed-length and chunked bodies.
 pub use crate::extensions::Extensions;
+mod headers;
+pub use headers::HeaderMapMut;
 use crate::extract::Param;
 
 #[derive(Drop)]
@@ -174,22 +176,7 @@ impl Request {
     }
 
     pub(crate) fn header_at(&self, from: usize, limit: usize) -> Result<Header, Status> {
-        let mut i = from;
-        while i < limit && token(self.bytes[i]) { i += 1; }
-        if i == from || i >= limit || self.bytes[i] != 58 { return Err(Status::BadRequest); }
-        let colon = i;
-        i += 1;
-        while i < limit && (self.bytes[i] == 32 || self.bytes[i] == 9) { i += 1; }
-        let start = i;
-        let mut end = start;
-        while i < limit && self.bytes[i] != 13 {
-            let b = self.bytes[i];
-            if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
-            i += 1;
-            if b != 32 && b != 9 { end = i; }
-        }
-        if i + 1 >= limit || self.bytes[i + 1] != 10 { return Err(Status::BadRequest); }
-        Ok(Header { colon, start, end, next: i + 2 })
+        parse_header(&self.bytes, from, limit)
     }
 
     fn parse_head(&mut self, limit: usize) -> Result<(), Status> {
@@ -413,3 +400,23 @@ impl Request {
 
 mod stream;
 pub use stream::{BodyDecoder, Bytes};
+
+fn parse_header<const N: usize>(bytes: &[u8; N], from: usize, limit: usize) -> Result<Header, Status> {
+    if limit > N { return Err(Status::BadRequest); }
+    let mut i = from;
+    while i < limit && token(bytes[i]) { i += 1; }
+    if i == from || i >= limit || bytes[i] != 58 { return Err(Status::BadRequest); }
+    let colon = i;
+    i += 1;
+    while i < limit && (bytes[i] == 32 || bytes[i] == 9) { i += 1; }
+    let start = i;
+    let mut end = start;
+    while i < limit && bytes[i] != 13 {
+        let b = bytes[i];
+        if (b < 32 && b != 9) || b == 127 { return Err(Status::BadRequest); }
+        i += 1;
+        if b != 32 && b != 9 { end = i; }
+    }
+    if i + 1 >= limit || bytes[i + 1] != 10 { return Err(Status::BadRequest); }
+    Ok(Header { colon, start, end, next: i + 2 })
+}

@@ -102,7 +102,7 @@ async fn read_next<I: AsyncRead + AsyncWrite>(stream: &mut I, input: &mut Pendin
 
 async fn connection<S, F, C: RequestInfo + Drop + 'static, I: AsyncRead + AsyncWrite + Drop + 'static>(
     mut stream: I, service: Service<S, F>, info: C, stop: mpsc::Sender<'static, u8, 1>)
-    where S: Copy + Drop, F: Future<Output = Response> + Drop {
+    where S: core::any::Any + Copy + Drop, F: Future<Output = Response> + Drop + 'static {
     let mut input = Pending { bytes: [0u8; 1024], start: 0, end: 0 };
     let mut count = 0usize;
     loop {

@@ -597,3 +597,55 @@ Tests can insert `MockConnectInfo<T>` as a fallback. An actual
 only, without access to the live stream. See the
 [ownership tests](integration/extensions.rt) and
 [TCP and Unix examples](integration/service.rt).
+
+### Async middleware and header edits
+
+Use the `raxum::from_fn!` macro with an async function. The existing
+`middleware::from_fn` function still accepts synchronous guards.
+
+```rust
+use raxum::{Request, Response};
+use raxum::middleware::Next;
+
+async fn audit(mut req: Request, next: Next) -> Response {
+    if let Err(e) = req.headers_mut().insert(b"x-checked", b"yes") {
+        return Response::error(e);
+    }
+    let mut response = next.run(req).await;
+    if let Err(e) = response.headers_mut().insert(b"x-audited", b"yes") {
+        return Response::error(e);
+    }
+    response
+}
+
+// Attach with service.layer(raxum::from_fn!(audit)).
+```
+
+The last layer added runs first. Return early to bypass the remaining
+layers or consume `Next` once to continue. Middleware can return any
+`IntoResponse` value. Outer maps see rejected responses. The service
+strips HEAD bodies after the outermost layer returns. Use `route_layer`
+to skip the default 404. Layer scope uses the original path.
+
+Read application state with `next.state::<T>()`. For independent state,
+use `raxum::from_fn_with_state!(&CONFIG, audit)` with a static value.
+Only that layer sees the override. A mismatched type returns
+`Status::Internal`. Service calls require static, copyable application
+state with compiler type identity, and static handler futures. The
+macros adapt named functions. They do not capture local variables.
+
+`headers_mut().insert` replaces all occurrences regardless of name case.
+`append` retains prior values and `remove` deletes all occurrences.
+Each returns whether the name was already present. `header` reads the
+first value on either message. Completed requests retain their 4096-byte
+head and 8192-byte total limits. Responses retain their 2048-byte limit.
+Invalid names, line breaks, framing edits and overflows leave the message
+untouched. Content-Length, Transfer-Encoding, Connection, Expect, Upgrade
+and Trailer are reserved. See [middleware tests](integration/around.rt).
+
+Only the async middleware path allocates a continuation. The target
+and each live async frame own page-rounded mappings, released on
+completion or cancellation. Allocation failure yields a 500 response.
+`Next::run` returns a small owning future. The eight-layer limit includes
+synchronous guards and response maps. This API operates on buffered
+requests and responses. Streaming connections use the transport API.

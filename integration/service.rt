@@ -1,3 +1,4 @@
+mod around;
 mod extensions;
 //! State, layer order, multiple slow clients and draining on shutdown.
 mod services;
@@ -129,6 +130,7 @@ async fn clients(address: SocketAddr, sender: oneshot::Sender<'_, ()>) -> u8 {
 }
 
 async fn checks() -> u8 {
+    let n = around::run().await; if n != 0 { return n; }
     let n = extensions::run(); if n != 0 { return n; }
     let n = services::run().await; if n != 0 { return n; }
     let bodies = body::run().await; if bodies != 0 { return bodies; }
@@ -176,6 +178,7 @@ async fn exercise(listener: TcpListener) -> u8 {
         .route_service(b"/peer", peer)
         .with_state(42u32).handler(handle)
         .layer(from_fn(gate)).layer(map_response(rewrite))
+        .layer(raxum::from_fn!(around::forward))
         .into_make_service_with_connect_info::<SocketAddr>();
     let address = match listener.local_addr() { Ok(a) => a, Err(_) => return 12 };
     let mut storage = oneshot::Storage::new();
