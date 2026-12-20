@@ -1,5 +1,0 @@
-core ../rattle/rattle/library/core/src/lib.rt
-os ../rokio/bootstrap/os/lib.rt core
-ravel ../ravel/src/lib.rt core
-ravel_json ../ravel-json/src/lib.rt core ravel
-app examples/inventory/formatter.rt core os ravel ravel_json
