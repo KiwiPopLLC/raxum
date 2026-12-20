@@ -5,7 +5,7 @@ The first coordinated release is **v0.1.0-preview.1**. Ravel and Ravel JSON
 have beta APIs. The other six libraries are developer previews. Expect
 breaking changes. Use trusted local data and disposable services.
 
-[Install](#install) · [API reference](#api-reference) · [Inventory service](#inventory-service) · [Verification](#verification) · [Contribute](#contribute)
+[Install](#install) · [API reference](#api-reference) · [Inventory service](#inventory-service) · [Verification](#verification) · [Contribute](#contribute) · [License](#license)
 
 ## Install
 
@@ -136,5 +136,13 @@ the compiler revision, manifest and synthetic input. See the
 and [security policy](https://github.com/KiwiPopLLC/raxum/blob/v0.1.0-preview.1/SECURITY.md)
 before sharing reports. Keep vulnerability details private.
 
-The repositories do not currently declare a project license. Public source
-access alone does not grant permission to redistribute the libraries.
+## License
+
+All eight libraries use the [Apache License, Version 2.0](https://github.com/KiwiPopLLC/raxum/blob/main/LICENSE)
+(`Apache-2.0`), the same license as [Rattle](https://github.com/anthropics/rattle/blob/main/LICENSE).
+The original `v0.1.0-preview.1` archives predate the addition of the license files.
+Each repository now includes a root `LICENSE` on `main`. The bootstrap cores
+also carry upstream attribution in the notices for
+[Rokio](https://github.com/KiwiPopLLC/rokio/blob/main/NOTICE),
+[Rift](https://github.com/KiwiPopLLC/rift/blob/main/NOTICE) and
+[Rally](https://github.com/KiwiPopLLC/rally/blob/main/NOTICE).
