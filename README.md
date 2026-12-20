@@ -3,11 +3,10 @@
 > **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/main/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
 
 Raxum is an experimental HTTP router for [Rattle](https://github.com/anthropics/rattle).
-Start with the [inventory service](examples/inventory) for a working
-Rokio, PostgreSQL and Ravel JSON example. The earlier [hello example](examples/hello/main.rt)
-illustrates route dispatch, but its combined manifest cannot build with
-the two different cores in this release. See the [suite guide](docs) for
-installation, API references and proof coverage.
+On main the [inventory service](examples/inventory) links all eight
+libraries in one executable. The [hello example](examples/hello/main.rt)
+also serves typed JSON directly. See the [suite guide](docs) for the
+tagged preview, API references and proof coverage.
 
 ## Routing
 
@@ -176,7 +175,10 @@ Run `./test-app` on x86-64 Linux or `qemu-x86_64-static -cpu max ./test-app` on 
 
 For `crates-service`, change the library list to `core,os`. Use `core` for `crates-json`.
 
-The [HTTP integration program](crates-http) and [hello example](crates-hello) currently require incompatible cores. Rokio needs its own task context, while Ravel depends on the standard core's conversion and array APIs. Test the service and JSON manifests separately until the two can share a core.
+The [HTTP integration program](crates-http) and [hello example](crates-hello)
+use the standard core with the Rokio adapter. Use `core,os` and a sibling
+Rokio checkout at `d49c2c64` or later. The hello server prints its loopback
+port and keeps serving until interrupted.
 
 ## License
 

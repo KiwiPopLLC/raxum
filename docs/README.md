@@ -76,6 +76,10 @@ ownership and error handling.
 
 ## Inventory service
 
+On main the [single-process example](../examples/inventory) uses all
+eight libraries with the upstream core. Use sibling checkouts of main
+for that walkthrough. The instructions below describe the tagged release.
+
 The [inventory walkthrough](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/examples/inventory)
 builds two programs and starts a disposable PostgreSQL database. Raxum
 matches a request on loopback. Rokio Postgres binds the SKU to an int4

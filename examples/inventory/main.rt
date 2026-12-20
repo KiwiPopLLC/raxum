@@ -2,7 +2,37 @@
 use raxum::{Request, Response, Router, Status};
 use raxum::routing::get;
 use rokio::net::TcpListener;
-use rokio_postgres::{Config, connect_unix};
+use rokio_postgres::{Config, MaybeRow, connect_unix, query};
+use raxum_json::Json;
+use raxum::response::IntoResponse;
+use ravel::Serialize;
+use rally::{Parser, Text};
+use rastro::{Dispatch, Fields, Value};
+use rastro::fmt::{Buffer, Subscriber};
+
+rally::parser! {
+    #[command(name = b"inventory")]
+    struct Options {
+        #[arg(positional_only = true)]
+        socket: Text,
+    }
+}
+
+#[derive(Serialize, Drop)]
+struct Inventory { sku: u32, stock: u32, available: bool }
+
+// Log only static labels and validated identifiers. Never render a raw
+// database error, an argument or a request body in a response or a log.
+fn log<const N: usize>(name: &[u8; N], id: u8) {
+    let mut trace = Dispatch::new(Subscriber::new(Buffer::<256>::new()).json());
+    let mut fields = Fields::new();
+    if let Err(_) = fields.record(b"sku", Value::U64(id as u64)) { return; }
+    if let Ok(true) = rastro::info!(trace, b"inventory", name, fields) {
+        let line = trace.subscriber().writer();
+        // The initialized prefix stays borrowed during this best-effort write.
+        unsafe { os::write(2, &raw const line.bytes()[0], line.len()); }
+    }
+}
 
 fn sku(router: &Router, request: &Request) -> Result<u8, Status> {
     let route = match router.recognize(request) {
@@ -19,33 +49,21 @@ fn sku(router: &Router, request: &Request) -> Result<u8, Status> {
     }
 }
 
-// One request at a time. Stop on a broken pipe or an oversized reply so
-// the next request can never consume part of this item's response.
-fn format_item(id: u8, count: u8) -> Result<Response, Status> {
-    let pair = [id, count];
-    // Both initialized bytes remain borrowed for the duration of write.
-    if unsafe { os::write(1, &raw const pair[0], 2) } != 2 { return Err(Status::Internal); }
-    let mut line = [0u8; 96];
-    let mut n = 0usize;
-    while n < 96 {
-        // n is in bounds and read has exclusive access to exactly one byte.
-        if unsafe { os::read(0, &raw mut line[n], 1) } != 1 { return Err(Status::Internal); }
-        if line[n] == 10 {
-            if n == 0 { return Err(Status::Internal); }
-            return Ok(Response::json(&line, n));
-        }
-        n += 1;
-    }
-    Err(Status::Internal)
-}
-
-async fn lookup(path: &[u8; 108], len: usize, id: u8) -> Result<i32, rokio_postgres::Error> {
+async fn lookup(path: &[u8; 108], len: usize, id: u8) -> Result<Response, rokio_postgres::Error> {
     let config = Config::new();
     let mut db = match connect_unix(&config, path, len).await {
         Ok(client) => client,
         Err(e) => return Err(e),
     };
-    db.query_int4(b"SELECT COALESCE((SELECT stock FROM public.inventory WHERE sku = $1::int4), -1)", id as i32).await
+    let stmt = query(b"SELECT stock FROM public.inventory WHERE sku = $1::int4").bind(&(id as i32));
+    let row = match stmt.fetch_optional(&mut db).await {
+        Ok(MaybeRow::Some(row)) => row,
+        Ok(MaybeRow::None) => return Ok(Response::error(Status::NotFound)),
+        Err(e) => return Err(e),
+    };
+    let stock: i32 = match row.try_get(0) { Ok(n) => n, Err(e) => return Err(e) };
+    if stock < 0 || stock > 255 { return Ok(Response::error(Status::Internal)); }
+    Ok(Json(Inventory { sku: id as u32, stock: stock as u32, available: stock != 0 }).into_response())
 }
 
 async fn serve(path: &[u8; 108], len: usize) -> u8 {
@@ -67,36 +85,28 @@ async fn serve(path: &[u8; 108], len: usize) -> u8 {
         };
         let response = match sku(&router, &request) {
             Err(e) => Response::error(e),
-            Ok(id) => match rokio::time::timeout(2000, lookup(path, len, id)).await {
-                Ok(Ok(-1)) => Response::error(Status::NotFound),
-                Ok(Ok(n)) => if n < 0 || n > 255 { Response::error(Status::Internal) } else {
-                    match format_item(id, n as u8) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            raxum_rokio::reply(&mut stream, &Response::error(e)).await;
-                            return 5;
-                        }
-                    }
-                },
-                _ => Response::error(Status::Internal),
-            },
+            Ok(id) => {
+                let result = rokio::time::timeout(2000, lookup(path, len, id)).await;
+                match result {
+                    Ok(lookup_result) => match rift::field(b"lookup_failed", lookup_result) {
+                        Ok(response) => { log(b"lookup", id); response },
+                        Err(error) => { log(error.name, id); Response::error(Status::Internal) },
+                    },
+                    Err(_) => { log(b"timeout", id); Response::error(Status::Internal) },
+                }
+            }
         };
         raxum_rokio::reply(&mut stream, &response.for_request(&request)).await;
     }
 }
 
 fn main() -> u8 {
-    let args = core::process::arguments();
-    let mut i = 0usize;
-    while i < args.len() && args.byte(i) != 0 { i += 1; }
-    if i == args.len() { return 1; }
-    i += 1;
+    let options = match Options::try_parse() { Ok(o) => o, Err(_) => return 1 };
+    let len = options.socket.len();
     let mut path = [0u8; 108];
-    let mut len = 0usize;
-    while args.byte(i) != 0 {
-        if len >= 107 { return 1; }
-        path[len] = args.byte(i);
-        len += 1;
+    let mut i = 0usize;
+    while i < len {
+        path[i] = options.socket.bytes()[i];
         i += 1;
     }
     if path[0] != b'/' { return 1; }

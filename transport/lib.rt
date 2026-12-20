@@ -24,7 +24,7 @@ pub async fn reply(stream: &mut TcpStream, response: &Response) -> Result<(), is
     stream.write_all(&response.bytes, response.len).await
 }
 
-use core::Copy;
+use core::marker::Copy;
 use raxum::Service;
 use rokio::net::TcpListener;
 use rokio::time::timeout;
@@ -45,7 +45,7 @@ async fn connection<S, F>(mut stream: TcpStream, service: Service<S, F>)
     timeout(10000, reply(&mut stream, &response)).await;
 }
 
-use core::Option::Some;
+use core::option::Option::Some;
 use rokio::task::JoinSet;
 
 // At most twelve connections, one listener and up to three descriptors

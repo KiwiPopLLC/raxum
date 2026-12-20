@@ -8,7 +8,9 @@ permissions:
   contents: read
 jobs:
   verify:
-    uses: KiwiPopLLC/rokio/.github/workflows/verify.yml@cee9039ec69b615afc31538409440a3ef14ff511
+    uses: KiwiPopLLC/rokio/.github/workflows/verify.yml@d49c2c64b2d370a44029ca3677a3209b1187831e
+    with:
+      rokio_ref: d49c2c64b2d370a44029ca3677a3209b1187831e
   inventory:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -28,25 +30,43 @@ jobs:
         path: rokio
         persist-credentials: false
         repository: KiwiPopLLC/rokio
-        ref: 7c6c378af85fcf9229996ee94e23fcac8e53b1d0
+        ref: d49c2c64b2d370a44029ca3677a3209b1187831e
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
         path: rokio-postgres
         persist-credentials: false
         repository: KiwiPopLLC/rokio-postgres
-        ref: ff5836ad597a0c58b18efb6a14b18e0f3dff089f
+        ref: a54cecf765b837a0799904db0e0ab73499c8542e
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
         path: ravel
         persist-credentials: false
         repository: KiwiPopLLC/ravel
-        ref: bff5cbf4bf32ad204496d5f68263dd3edc6627e7
+        ref: 540802870c68b60601c546c8704d89a3ea3b5116
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
         path: ravel-json
         persist-credentials: false
         repository: KiwiPopLLC/ravel-json
-        ref: e370759630120edae7f8d59cf15188dad9eac9b0
+        ref: 3eaffc8f3c7f1bd9f1c47b8511c6447cac6ee5f5
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        path: rally
+        persist-credentials: false
+        repository: KiwiPopLLC/rally
+        ref: de6ade9a08b99408e465c956cdb88e2b9722c065
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        path: rift
+        persist-credentials: false
+        repository: KiwiPopLLC/rift
+        ref: de6854aa20368cfff5a3a60b3ba7306f067547c0
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        path: rastro
+        persist-credentials: false
+        repository: KiwiPopLLC/rastro
+        ref: a0046e37a547fddc378be845a8eded3ee4e8cee9
     - name: Verify the precompiled Linux toolchain
       shell: bash
       run: |
@@ -66,10 +86,11 @@ jobs:
         export PATH="$(pg_config --bindir):$PATH"
         export TMPDIR="$RUNNER_TEMP"
         sed -n '/^```bash$/,/^```$/p' examples/inventory/README.md | grep -v '^```' > "$RUNNER_TEMP/walkthrough"
-        bash "$RUNNER_TEMP/walkthrough" | tee "$RUNNER_TEMP/output"
+        bash "$RUNNER_TEMP/walkthrough" 2> >(tee "$RUNNER_TEMP/log" >&2) | tee "$RUNNER_TEMP/output"
         grep -Fq '{"sku":7,"stock":12,"available":true}' "$RUNNER_TEMP/output"
         grep -Fq '{"sku":8,"stock":0,"available":false}' "$RUNNER_TEMP/output"
         grep -Fq '{"sku":7,"stock":19,"available":true}' "$RUNNER_TEMP/output"
         test "$(grep -Fxc 400 "$RUNNER_TEMP/output")" = 3
         grep -Fxq 404 "$RUNNER_TEMP/output"
         grep -Fxq 405 "$RUNNER_TEMP/output"
+        grep -Fq '"name":"lookup","fields":{"sku":7}' "$RUNNER_TEMP/log"

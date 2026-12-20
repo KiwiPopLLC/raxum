@@ -1,7 +1,13 @@
-core ../rokio/bootstrap/core/lib.rt
-os ../rokio/bootstrap/os/lib.rt core
+core ../rattle/rattle/library/core/src/lib.rt
+os ../rokio/bootstrap/os/standard.rt core
 rokio ../rokio/src/lib.rt core os
 raxum src/lib.rt core
 raxum_rokio transport/lib.rt core rokio raxum
+ravel ../ravel/src/lib.rt core
+ravel_json ../ravel-json/src/lib.rt core ravel
+raxum_json json/lib.rt core raxum ravel ravel_json
 rokio_postgres ../rokio-postgres/src/lib.rt core rokio
-app examples/inventory/main.rt core os rokio raxum raxum_rokio rokio_postgres
+rally ../rally/src/lib.rt core
+rift ../rift/src/lib.rt core
+rastro ../rastro/src/lib.rt core
+app examples/inventory/main.rt core os rokio raxum raxum_rokio ravel raxum_json rokio_postgres rally rift rastro
