@@ -1,0 +1,7 @@
+core ../rokio/bootstrap/core/lib.rt
+os ../rokio/bootstrap/os/lib.rt core
+rokio ../rokio/src/lib.rt core os
+raxum src/lib.rt core
+raxum_rokio transport/lib.rt core rokio raxum
+rokio_postgres ../rokio-postgres/src/lib.rt core rokio
+app examples/inventory/main.rt core os rokio raxum raxum_rokio rokio_postgres

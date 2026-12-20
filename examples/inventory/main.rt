@@ -1,0 +1,104 @@
+//! A serial, loopback-only inventory API for a disposable PostgreSQL database.
+use raxum::{Request, Response, Router, Status};
+use raxum::routing::get;
+use rokio::net::TcpListener;
+use rokio_postgres::{Config, connect_unix};
+
+fn sku(router: &Router, request: &Request) -> Result<u8, Status> {
+    let route = match router.recognize(request) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    let param = match route.path(b"sku") {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    match param.as_u32() {
+        Ok(n) => if n > 0 && n <= 255 { Ok(n as u8) } else { Err(Status::BadRequest) },
+        Err(e) => Err(e),
+    }
+}
+
+// One request at a time. Stop on a broken pipe or an oversized reply so
+// the next request can never consume part of this item's response.
+fn format_item(id: u8, count: u8) -> Result<Response, Status> {
+    let pair = [id, count];
+    // Both initialized bytes remain borrowed for the duration of write.
+    if unsafe { os::write(1, &raw const pair[0], 2) } != 2 { return Err(Status::Internal); }
+    let mut line = [0u8; 96];
+    let mut n = 0usize;
+    while n < 96 {
+        // n is in bounds and read has exclusive access to exactly one byte.
+        if unsafe { os::read(0, &raw mut line[n], 1) } != 1 { return Err(Status::Internal); }
+        if line[n] == 10 {
+            if n == 0 { return Err(Status::Internal); }
+            return Ok(Response::json(&line, n));
+        }
+        n += 1;
+    }
+    Err(Status::Internal)
+}
+
+async fn lookup(path: &[u8; 108], len: usize, id: u8) -> Result<i32, rokio_postgres::Error> {
+    let config = Config::new();
+    let mut db = match connect_unix(&config, path, len).await {
+        Ok(client) => client,
+        Err(e) => return Err(e),
+    };
+    db.query_int4(b"SELECT COALESCE((SELECT stock FROM public.inventory WHERE sku = $1::int4), -1)", id as i32).await
+}
+
+async fn serve(path: &[u8; 108], len: usize) -> u8 {
+    let router = Router::new().route(b"/stock/{sku}", get(1));
+    if let Err(_) = router.validate() { return 2; }
+    let listener = match TcpListener::bind_loopback(18081) {
+        Ok(l) => l,
+        Err(_) => return 3,
+    };
+    loop {
+        let mut stream = match listener.accept().await { Ok(s) => s, Err(_) => return 4 };
+        let request = match rokio::time::timeout(2000, raxum_rokio::receive(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                raxum_rokio::reply(&mut stream, &Response::error(e)).await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let response = match sku(&router, &request) {
+            Err(e) => Response::error(e),
+            Ok(id) => match rokio::time::timeout(2000, lookup(path, len, id)).await {
+                Ok(Ok(-1)) => Response::error(Status::NotFound),
+                Ok(Ok(n)) => if n < 0 || n > 255 { Response::error(Status::Internal) } else {
+                    match format_item(id, n as u8) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            raxum_rokio::reply(&mut stream, &Response::error(e)).await;
+                            return 5;
+                        }
+                    }
+                },
+                _ => Response::error(Status::Internal),
+            },
+        };
+        raxum_rokio::reply(&mut stream, &response.for_request(&request)).await;
+    }
+}
+
+fn main() -> u8 {
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    if i == args.len() { return 1; }
+    i += 1;
+    let mut path = [0u8; 108];
+    let mut len = 0usize;
+    while args.byte(i) != 0 {
+        if len >= 107 { return 1; }
+        path[len] = args.byte(i);
+        len += 1;
+        i += 1;
+    }
+    if path[0] != b'/' { return 1; }
+    match rokio::block_on(serve(&path, len)) { Ok(n) => n, Err(_) => 6 }
+}
