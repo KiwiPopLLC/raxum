@@ -1,6 +1,6 @@
 # Raxum
 
-> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/main/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
 
 Raxum is an experimental HTTP router for [Rattle](https://github.com/anthropics/rattle).
 Start with the [inventory service](examples/inventory) for a working
@@ -177,3 +177,7 @@ Run `./test-app` on x86-64 Linux or `qemu-x86_64-static -cpu max ./test-app` on 
 For `crates-service`, change the library list to `core,os`. Use `core` for `crates-json`.
 
 The [HTTP integration program](crates-http) and [hello example](crates-hello) currently require incompatible cores. Rokio needs its own task context, while Ravel depends on the standard core's conversion and array APIs. Test the service and JSON manifests separately until the two can share a core.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
