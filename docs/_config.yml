@@ -1,0 +1,5 @@
+title: Rattle libraries
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter: null

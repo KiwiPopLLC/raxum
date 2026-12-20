@@ -1,17 +1,13 @@
 # Raxum
 
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 Raxum is an experimental HTTP router for [Rattle](https://github.com/anthropics/rattle).
-The [hello example](examples/hello/main.rt) runs concurrent connections on
-[Rokio](https://github.com/KiwiPopLLC/rokio) and uses
-[Ravel JSON](https://github.com/KiwiPopLLC/ravel-json) to escape a greeting.
-
-```http
-GET /hello/Kiwi HTTP/1.1
-Host: localhost
-```
-
-Returns `{"message":"Hello, Kiwi!"}` with status 200. Unknown paths return
-404. A method mismatch returns 405 with an Allow header for the chosen path.
+Start with the [inventory service](examples/inventory) for a working
+Rokio, PostgreSQL and Ravel JSON example. The earlier [hello example](examples/hello/main.rt)
+illustrates route dispatch, but its combined manifest cannot build with
+the two different cores in this release. See the [suite guide](docs) for
+installation, API references and proof coverage.
 
 ## Routing
 

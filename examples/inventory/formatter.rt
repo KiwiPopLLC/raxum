@@ -1,0 +1,25 @@
+//! Read pairs of bytes (SKU, stock) and write one bounded JSON line per pair.
+use ravel::Serialize;
+
+#[derive(Serialize, Drop)]
+struct Inventory { sku: u32, stock: u32, available: bool }
+
+fn main() -> u8 {
+    loop {
+        let mut pair = [0u8; 2];
+        // Each read borrows one live byte exclusively until the syscall returns.
+        let first = unsafe { os::read(0, &raw mut pair[0], 1) };
+        if first == 0 { return 0; }
+        if first != 1 || unsafe { os::read(0, &raw mut pair[1], 1) } != 1 { return 1; }
+        let item = Inventory { sku: pair[0] as u32, stock: pair[1] as u32, available: pair[1] != 0 };
+        let mut bytes = [0u8; 96];
+        let n = match ravel_json::to_writer(&item, &mut bytes) {
+            Ok(n) => n,
+            Err(_) => return 2,
+        };
+        if n >= 96 { return 3; }
+        bytes[n] = 10;
+        // A single frame fits in PIPE_BUF. A short write terminates the protocol.
+        if unsafe { os::write(1, &raw const bytes[0], n + 1) } != (n + 1) as isize { return 4; }
+    }
+}
