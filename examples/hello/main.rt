@@ -121,7 +121,12 @@ pub fn router() -> Router {
         .route(b"/json", post(7))
 }
 
+async fn stop(mut signals: rokio::signal::Signal, failed: &mut bool) {
+    if let Err(_) = signals.recv().await { *failed = true; }
+}
+
 fn main() -> u8 {
+    let signals = match rokio::signal::shutdown() { Ok(s) => s, Err(_) => return 7 };
     let app = router();
     if let Err(_) = app.validate() { return 6; }
     let listener = match Runtime::new().block_on(TcpListener::bind(0)) {
@@ -134,8 +139,10 @@ fn main() -> u8 {
         Err(_) => return 3,
     }
     let service = app.with_state(()).handler(respond);
-    match Runtime::new().block_on(raxum_rokio::serve(&listener, service)) {
-        Ok(Ok(())) => 4,
+    let mut failed = false;
+    let server = raxum_rokio::serve_with_graceful_shutdown(&listener, service, stop(signals, &mut failed));
+    match Runtime::new().block_on(server) {
+        Ok(Ok(())) => if failed { 4 } else { 0 },
         _ => 5,
     }
 }

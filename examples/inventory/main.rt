@@ -1,8 +1,10 @@
 //! A serial, loopback-only inventory API for a disposable PostgreSQL database.
 use raxum::{Request, Response, Router, Status};
 use raxum::routing::get;
-use rokio::net::TcpListener;
-use rokio_postgres::{Config, MaybeRow, connect_unix, query};
+use rokio::net::TcpSocket;
+use rokio_postgres::{Client, Config, Connector, MaybeRow, Pool, connect_unix, query};
+use rokio::future::{Either, select};
+use rokio::signal::{self, Signal};
 use raxum_json::Json;
 use raxum::response::IntoResponse;
 use ravel::Serialize;
@@ -49,14 +51,18 @@ fn sku(router: &Router, request: &Request) -> Result<u8, Status> {
     }
 }
 
-async fn lookup(path: &[u8; 108], len: usize, id: u8) -> Result<Response, rokio_postgres::Error> {
-    let config = Config::new();
-    let mut db = match connect_unix(&config, path, len).await {
-        Ok(client) => client,
-        Err(e) => return Err(e),
-    };
+#[derive(Drop)]
+struct Local { config: Config, path: [u8; 108], len: usize }
+
+impl Connector for Local {
+    fn open(&self) -> impl Future<Output = Result<Client, rokio_postgres::Error>> + Drop {
+        connect_unix(&self.config, &self.path, self.len)
+    }
+}
+
+async fn lookup(pool: &Pool<Local, 1>, id: u8) -> Result<Response, rokio_postgres::Error> {
     let stmt = query(b"SELECT stock FROM public.inventory WHERE sku = $1::int4").bind(&(id as i32));
-    let row = match stmt.fetch_optional(&mut db).await {
+    let row = match pool.fetch_optional(&stmt).await {
         Ok(MaybeRow::Some(row)) => row,
         Ok(MaybeRow::None) => return Ok(Response::error(Status::NotFound)),
         Err(e) => return Err(e),
@@ -66,15 +72,26 @@ async fn lookup(path: &[u8; 108], len: usize, id: u8) -> Result<Response, rokio_
     Ok(Json(Inventory { sku: id as u32, stock: stock as u32, available: stock != 0 }).into_response())
 }
 
-async fn serve(path: &[u8; 108], len: usize) -> u8 {
+async fn serve(pool: &Pool<Local, 1>, mut shutdown: Signal) -> u8 {
     let router = Router::new().route(b"/stock/{sku}", get(1));
     if let Err(_) = router.validate() { return 2; }
-    let listener = match TcpListener::bind_loopback(18081) {
+    // Allow an immediate restart while closed loopback connections linger.
+    let socket = match TcpSocket::new_v4() { Ok(s) => s, Err(_) => return 3 };
+    if let Err(_) = socket.set_reuseaddr(true) { return 3; }
+    if let Err(_) = socket.bind(18081u16) { return 3; }
+    let listener = match socket.listen(128) {
         Ok(l) => l,
         Err(_) => return 3,
     };
     loop {
-        let mut stream = match listener.accept().await { Ok(s) => s, Err(_) => return 4 };
+        // Finish an accepted request before observing shutdown. Prefer a
+        // pending signal over another accept when both are ready.
+        let mut stream = match select(shutdown.recv(), listener.accept(), true).await {
+            Either::First(Ok(_)) => return 0,
+            Either::First(Err(_)) => return 5,
+            Either::Second(Ok(s)) => s,
+            Either::Second(Err(_)) => return 4,
+        };
         let request = match rokio::time::timeout(2000, raxum_rokio::receive(&mut stream)).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
@@ -86,7 +103,7 @@ async fn serve(path: &[u8; 108], len: usize) -> u8 {
         let response = match sku(&router, &request) {
             Err(e) => Response::error(e),
             Ok(id) => {
-                let result = rokio::time::timeout(2000, lookup(path, len, id)).await;
+                let result = rokio::time::timeout(2000, lookup(pool, id)).await;
                 match result {
                     Ok(lookup_result) => match rift::field(b"lookup_failed", lookup_result) {
                         Ok(response) => { log(b"lookup", id); response },
@@ -110,5 +127,10 @@ fn main() -> u8 {
         i += 1;
     }
     if path[0] != b'/' { return 1; }
-    match rokio::block_on(serve(&path, len)) { Ok(n) => n, Err(_) => 6 }
+    let shutdown = match signal::shutdown() { Ok(s) => s, Err(_) => return 5 };
+    let connector = Local { config: Config::new(), path, len };
+    let pool = match Pool::<_, 1>::with_connector(connector) { Ok(p) => p, Err(_) => return 7 };
+    let status = match rokio::block_on(serve(&pool, shutdown)) { Ok(n) => n, Err(_) => 6 };
+    if let Err(_) = pool.close() { return 8; }
+    status
 }

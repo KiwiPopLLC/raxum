@@ -177,8 +177,10 @@ For `crates-service`, change the library list to `core,os`. Use `core` for `crat
 
 The [HTTP integration program](crates-http) and [hello example](crates-hello)
 use the standard core with the Rokio adapter. Use `core,os` and a sibling
-Rokio checkout at `d49c2c64` or later. The hello server prints its loopback
-port and keeps serving until interrupted.
+Rokio checkout at `412dee4b` or later. The hello server prints its loopback
+port. SIGINT or SIGTERM stops acceptance and drains existing requests
+through `serve_with_graceful_shutdown`. The inventory example also needs
+Rokio Postgres at `07f4e93d` or later.
 
 ## License
 

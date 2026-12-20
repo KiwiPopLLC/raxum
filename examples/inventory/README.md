@@ -61,7 +61,9 @@ server=$!
 
 Port 18081 must be free. The socket path must fit 48 bytes.
 A request read or database lookup times out after two seconds.
-The server opens a new local connection for each valid SKU.
+The serial server uses one pooled Unix socket. A checkout tests the idle
+connection before sending SQL. Release resets the session with `DISCARD ALL`.
+SIGINT or SIGTERM stops acceptance after the current request finishes.
 
 ```bash
 base=http://127.0.0.1:18081/stock
@@ -73,6 +75,13 @@ done
 curl -sS -X POST -o /dev/null -w '%{http_code}\n' "$base/7"
 psql -U postgres -h "$db" -d postgres -c 'UPDATE inventory SET stock = 19 WHERE sku = 7'
 curl -fsS -w '\n' "$base/7"
+pg_ctl -D "$db" -m fast -w stop
+curl -sS -o /dev/null -w '%{http_code}\n' "$base/7"
+pg_ctl -D "$db" -l "$db/test.log" -o "-k $db -h '' -p 5432" -w start
+curl -fsS -w '\n' "$base/7"
+kill -TERM "$server"
+wait "$server"
+server=''
 cleanup_inventory
 trap - EXIT
 ```
@@ -80,5 +89,7 @@ trap - EXIT
 SKU 7 changes from 12 to 19 without restarting. SKU 8 has zero stock
 and `available` is false. Expect 400 for invalid IDs, 404 for a missing
 row and 405 for POST. A database failure returns 500 without database
-details. After shutdown the temporary directory in `$run` contains only
-the demo executable and disposable cluster.
+details. The next lookup after the database restarts returns 19. The
+server exits successfully on SIGTERM and closes its pool. After shutdown
+the temporary directory in `$run` contains only the demo executable and
+disposable cluster.

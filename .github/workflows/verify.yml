@@ -8,9 +8,9 @@ permissions:
   contents: read
 jobs:
   verify:
-    uses: KiwiPopLLC/rokio/.github/workflows/verify.yml@d49c2c64b2d370a44029ca3677a3209b1187831e
+    uses: KiwiPopLLC/rokio/.github/workflows/verify.yml@412dee4b282db1d79d88ddc1c3118511e7f01e01
     with:
-      rokio_ref: d49c2c64b2d370a44029ca3677a3209b1187831e
+      rokio_ref: 412dee4b282db1d79d88ddc1c3118511e7f01e01
   inventory:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -30,13 +30,13 @@ jobs:
         path: rokio
         persist-credentials: false
         repository: KiwiPopLLC/rokio
-        ref: d49c2c64b2d370a44029ca3677a3209b1187831e
+        ref: 412dee4b282db1d79d88ddc1c3118511e7f01e01
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
         path: rokio-postgres
         persist-credentials: false
         repository: KiwiPopLLC/rokio-postgres
-        ref: a54cecf765b837a0799904db0e0ab73499c8542e
+        ref: 07f4e93dab6de45a81bde70ec59d791aafaa43bd
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       with:
         path: ravel
@@ -93,4 +93,6 @@ jobs:
         test "$(grep -Fxc 400 "$RUNNER_TEMP/output")" = 3
         grep -Fxq 404 "$RUNNER_TEMP/output"
         grep -Fxq 405 "$RUNNER_TEMP/output"
+        grep -Fxq 500 "$RUNNER_TEMP/output"
+        grep -Fq '"name":"lookup_failed","fields":{"sku":7}' "$RUNNER_TEMP/log"
         grep -Fq '"name":"lookup","fields":{"sku":7}' "$RUNNER_TEMP/log"
